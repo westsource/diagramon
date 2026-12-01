@@ -249,13 +249,14 @@ window.DGM = window.DGM || {};
     box.appendChild(name);
 
     const acts = h("div", "ws-acts");
+    // 没工作区时**不放任何图标**：下方空态已有大号「打开文件夹」按钮，
+    // 顶栏再来一个只会分走视线（同一动作两处入口）。
     if (root) {
       acts.innerHTML =
         `<button class="icon-btn" data-a="new" title="${esc(t("side.ws.newFile"))}">${icon("plus", "ico-sm")}</button>` +
+        `<button class="icon-btn" data-a="open" title="${esc(t("side.ws.openFolder"))}">${icon("folderOpen", "ico-sm")}</button>` +
         `<button class="icon-btn" data-a="refresh" title="${esc(t("side.ws.refresh"))}">${icon("refresh", "ico-sm")}</button>` +
         `<button class="icon-btn" data-a="close" title="${esc(t("side.ws.closeWs"))}">${icon("close", "ico-sm")}</button>`;
-    } else {
-      acts.innerHTML = `<button class="icon-btn" data-a="open" title="${esc(t("side.ws.openFolder"))}">${icon("folderOpen", "ico-sm")}</button>`;
     }
     acts.addEventListener("click", async (e) => {
       const b = e.target.closest("button");

@@ -1235,8 +1235,45 @@ window.DGM = window.DGM || {};
     });
     if (typeof window.mermaid.parse === "function") await window.mermaid.parse(body);
     const out = await window.mermaid.render(`dgm-${mine}`, body);
-    return out.svg;
+    return withUniformFont(out.svg, `dgm-${mine}`, fontPx, body);
   }
+
+  /**
+   * 把「统一字号」补进渲染结果。
+   *
+   * 为什么不能只靠 `themeVariables.fontSize`：Mermaid 12 里只有一部分图类型
+   * （flowchart / class / state / mindmap / architecture / journey / timeline /
+   * block / kanban …）让文本继承根字号；sequence、gantt、pie、quadrant、sankey、
+   * xychart、packet、ER 的边标签等把字号写死在自己的 `<style>` 或内联属性里
+   * （实测：设置 30px 后它们仍停在 10–25px）。用户看到的就是「有时生效、有时不生效」。
+   *
+   * 做法：按 `px / 16`（Mermaid 主题的基准字号）**等比放大渲染结果里所有绝对字号**，
+   * 再把根字号钉到 `px`。这样主标签正好等于设置值，轴刻度/表头这类次级文字
+   * 保持原有大小关系（不会像「一律 30px」那样把甘特图日期轴挤到一起）。
+   * 只改这一次的 SVG，不碰正文；源码里显式写了字号（init 指令 / classDef /
+   * style / themeCSS）时整段跳过 —— 与发布说明的「源码写死的字号始终优先」一致。
+   */
+  function withUniformFont(svg, id, px, body) {
+    if (!px || SRC_FONT_RE.test(body)) return svg;
+    const k = px / MERMAID_BASE_FONT;
+    // 已经是目标字号的值（themeVariables.fontSize 已经改到的主标签/根字号）原样保留，
+    // 只放大引擎写死的次级字号 —— 否则会二次缩放（30px 再乘 30/16 = 56.25px）。
+    const scaled = (v) => (Math.abs(Number(v) - px) < 0.01 ? Number(v) : Math.round(Number(v) * k * 100) / 100);
+    const scalePx = (v) => `${scaled(v)}px`;
+    const scaleDecl = (css) => css.replace(/font-size\s*:\s*([0-9.]+)px/gi, (m, v) => `font-size: ${scalePx(v)}`);
+    // 只动样式块、内联样式与 font-size 呈现属性；正文文本里的同名字样不碰。
+    svg = svg.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, (m, open, css, close) => open + scaleDecl(css) + close);
+    svg = svg.replace(/(\bstyle=")([^"]*)(")/gi, (m, open, decl, close) => open + scaleDecl(decl) + close);
+    svg = svg.replace(/(\bfont-size=")([0-9.]+)(px)?(")/gi,
+      (m, open, v, unit, close) => open + String(scaled(v)) + close);
+    const at = svg.lastIndexOf("</svg>");
+    return at < 0 ? svg : svg.slice(0, at) + `<style>#${id}{font-size:${px}px}</style>` + svg.slice(at);
+  }
+
+  /** Mermaid 主题的基准字号（`#id{…font-size:16px}`）。 */
+  const MERMAID_BASE_FONT = 16;
+  /** 源码自己声明过字号（含 Mermaid 的 init/classDef/themeCSS）⇒ 统一字号让位。 */
+  const SRC_FONT_RE = /font-?size|themecss/i;
 
   async function renderDot(body, engine, d) {
     if (!window.DGMGraphviz) {
