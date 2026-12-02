@@ -183,9 +183,8 @@ window.DGM = window.DGM || {};
       DGM.shell.renderFsBanner();
       DGM.shell.render();
     });
-    DGM.bus.on("search:changed", () => {
-      if (DGM.sidebar) DGM.sidebar.render();
-    });
+    // 搜索的界面更新由 sidebar 自己按结果区节流重画；这里再 render 一次
+    // 等于把搜索框每秒重建两遍，正是输入被打断的来源。
 
     // 语言切换时整页重渲染（各模块文案都走 i18n）
     DGM.i18n.onChange(() => {
