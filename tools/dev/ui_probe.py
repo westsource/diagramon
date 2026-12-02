@@ -1667,7 +1667,7 @@ def main() -> int:
             "  if (input) {"
             "    input.value = 'graph';"
             "    input.dispatchEvent(new Event('input', { bubbles: true }));"
-            "    await wait(700);"
+            "    await wait(900);"
             "  }"
             "  const typed = !!(DGM.state.search.query || '').trim();"
             "  const results = !!document.querySelector('#side-view .search-results');"

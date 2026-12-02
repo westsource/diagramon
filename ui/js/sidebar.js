@@ -596,6 +596,35 @@ window.DGM = window.DGM || {};
   }
 
   let searchTimer = 0;
+  let searchPaintTimer = 0;
+
+  /**
+   * 只重画结果区，不重建整块侧栏。
+   *
+   * `search://hit` 是**流式**的：一次全库搜索可能推几百条，每条都触发
+   * `search:changed`。原先这里整块 `render()`，等于把搜索框也拆掉重建几百次 ——
+   * 光标丢失、输入被打断，用户看到的就是「搜索太快导致打字卡」。
+   * 输入框与标题栏不动，只把命中列表按 ~8 帧/秒节流刷新。
+   */
+  function paintSearchOnly() {
+    const host = el.sideView;
+    if (!host || (state.panels().sidebar_view || "explorer") !== "explorer") return false;
+    const results = host.querySelector(".search-results");
+    if (!state.search.query.trim() || !results) return false;
+    renderSearchResults(results);
+    const stop = $("#search-stop");
+    if (stop) stop.hidden = !state.search.running;
+    return true;
+  }
+
+  /** 命中流很密：合并到最多每 120ms 画一次；查询从空变非空/清空时才走整块重建。 */
+  function scheduleSearchPaint() {
+    if (searchPaintTimer) return;
+    searchPaintTimer = setTimeout(() => {
+      searchPaintTimer = 0;
+      if (!paintSearchOnly()) render();
+    }, 120);
+  }
 
   /** Explorer 顶部的搜索条。结果由 viewExplorer 在当前查询非空时接在下面。 */
   function explorerSearch() {
@@ -626,8 +655,10 @@ window.DGM = window.DGM || {};
       searchQuery = input.value;
       syncClear();
       clearTimeout(searchTimer);
-      // 去抖：全库搜索有真实 IO，别每敲一个字就扫一遍
-      searchTimer = setTimeout(() => state.runSearch(searchQuery), 220);
+      // 去抖：全库搜索是真实磁盘 IO，别每敲一个字就扫一遍。
+      // 停手 500ms 才搜 —— 300ms 在词间停顿时仍会被触发（普通打字节奏 150–250ms/
+      // 键，换词停顿常超过 300ms）；想立刻看结果就按回车（见下面的 keydown）。
+      searchTimer = setTimeout(() => state.runSearch(searchQuery), 500);
     });
     $("input[type=checkbox]", field).addEventListener("change", (e) => {
       state.runSearch(searchQuery, { regex: e.target.checked });
@@ -648,6 +679,12 @@ window.DGM = window.DGM || {};
       });
     }
     field.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        clearTimeout(searchTimer);
+        state.runSearch(searchQuery);
+        return;
+      }
       if (e.key === "Escape" && input.value) {
         e.preventDefault();
         e.stopPropagation();
@@ -663,6 +700,7 @@ window.DGM = window.DGM || {};
     if (!ws) box.appendChild(tip(esc(t("side.search.needWorkspace"))));
 
     const stop = h("div", "side-acts");
+    stop.id = "search-stop";
     stop.hidden = !state.search.running;
     stop.innerHTML = `<button class="btn sm ghost" data-a="stop">${icon("close")}${esc(t("side.search.stop"))}</button>`;
     stop.addEventListener("click", () => state.cancelSearch());
@@ -1207,7 +1245,9 @@ window.DGM = window.DGM || {};
     if (v === "explorer") render();
   });
   DGM.bus.on("search:changed", () => {
-    if ((state.panels().sidebar_view || "explorer") === "explorer") render();
+    if ((state.panels().sidebar_view || "explorer") !== "explorer") return;
+    // 流式命中只重画结果区，不重建搜索框（见 paintSearchOnly 的注释）
+    scheduleSearchPaint();
   });
   DGM.bus.on("fs:changed", () => {
     const v = state.panels().sidebar_view || "explorer";

@@ -1025,7 +1025,7 @@ pub async fn ai_chat(
         &req.history,
         &req.files,
     );
-    // 长期记忆：作为**独立的 system 消息**注入（不改 `system_prompt` 本身）。
+    // 长期记忆：并进**第一条 system 消息**的正文（严格网关只允许一条 system，见 inject_memory）。
     // 关掉开关时这里拿到 `None`，请求体与没有记忆时**逐字节一致**。
     let messages = match memory_block(&st, &active_doc_key(&st)) {
         Some(block) => ai::inject_memory(messages, &block),
@@ -1759,7 +1759,7 @@ fn active_scheme(state: &AppState) -> String {
 /// 组装配色约定块。**色系为空 ⇒ `None`**：关掉自动配色时一个字节都不注入，
 /// 否则模型会写出"没人兑现的角色标记"，用户看到的是"AI 说要配色、结果没色"。
 ///
-/// 与记忆块同一套注入方式（独立 system 消息，追加在 system 之后），
+/// 与记忆块同一套注入方式（并进第一条 system 消息的正文），
 /// 不改 `system_prompt` 本身 —— 那个函数被 BYOK 与云网关共用。
 fn palette_block(state: &AppState, format: FormatId) -> Option<String> {
     let rules = app_core::palette::prompt_rules(format)?;
