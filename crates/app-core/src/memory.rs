@@ -278,7 +278,7 @@ mod tests {
     }
 
     /// 一条内容都没有时**返回空串**，而不是只带标题的块 ——
-    /// 否则每个请求都会多出一条什么信息都没有的 system 消息。
+    /// 否则每个请求都会多出一段什么都没有的系统指令。
     #[test]
     fn block_is_empty_when_nothing_is_usable() {
         assert!(prompt_block(&[], "", PROMPT_MAX_CHARS).is_empty());

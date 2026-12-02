@@ -329,32 +329,42 @@ pub fn build_messages_with_history_images(
 
 /* ------------------------------------------------------------------ 长期记忆 */
 
-/// 把记忆块作为**独立的 system 消息**插在第一条 system 之后。
+/// 把记忆 / 配色块并进**第一条 system 消息**的正文。
 ///
-/// 为什么不拼进 `system_prompt()`：那个函数有单测、且 BYOK 与云网关共用；拼进去会让
-/// "有记忆"和"没记忆"两种情形挤在同一个函数里，而它们必须能被**独立断言** ——
+/// 为什么不是新增一条 system：严格的 OpenAI 兼容实现（vLLM / Qwen 系网关）只允许
+/// **一条** system，且必须在第 0 位；第二条即使紧挨着也会 400
+/// `System message must be at the beginning.`
+/// （2026-12-02「数研院六里桥」qwen3.5-122b 实测）。并进同一条既保住"系统指令区"
+/// 的语义，又让整个请求始终只有一条 system。
+///
+/// 为什么不直接拼进 `system_prompt()`：那个函数有单测、且 BYOK 与云网关共用；拼进去会
+/// 让"有记忆"和"没记忆"两种情形挤在同一个函数里，而它们必须能被**独立断言** ——
 /// 关掉记忆时请求体要与以前一模一样。
-pub fn inject_memory(messages: Vec<serde_json::Value>, block: &str) -> Vec<serde_json::Value> {
+pub fn inject_memory(mut messages: Vec<serde_json::Value>, block: &str) -> Vec<serde_json::Value> {
     use serde_json::json;
 
     let block = block.trim();
     if block.is_empty() {
         return messages;
     }
-    let mut out = Vec::with_capacity(messages.len() + 1);
-    let mut inserted = false;
-    for message in messages {
-        let is_system = message.get("role").and_then(|r| r.as_str()) == Some("system");
-        out.push(message);
-        if is_system && !inserted {
-            out.push(json!({ "role": "system", "content": block }));
-            inserted = true;
+    let first_is_system = messages
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("system");
+    if first_is_system {
+        let first = messages.first_mut().expect("first_is_system");
+        let merged = match first.get("content").and_then(|c| c.as_str()) {
+            Some(text) if !text.trim().is_empty() => format!("{text}\n\n{block}"),
+            _ => block.to_string(),
+        };
+        if let Some(obj) = first.as_object_mut() {
+            obj.insert("content".into(), json!(merged));
         }
+        return messages;
     }
-    if !inserted {
-        out.insert(0, json!({ "role": "system", "content": block }));
-    }
-    out
+    messages.insert(0, json!({ "role": "system", "content": block }));
+    messages
 }
 
 /// 最多留几条候选。宁缺勿滥：自动提取的价值在于"少而准"，多了就变成噪音清单。
@@ -574,6 +584,13 @@ pub fn extract_code(text: &str, format: FormatId) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn system_count(messages: &[serde_json::Value]) -> usize {
+        messages
+            .iter()
+            .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+            .count()
+    }
 
     #[test]
     fn system_prompt_names_the_target_format_and_forbids_chatter() {
@@ -840,18 +857,19 @@ mod tests {
 
     /* ---------------- 长期记忆 ---------------- */
 
-    /// 记忆块必须夹在**第一条 system 之后**：这样它既在系统指令区（模型会当规则看），
-    /// 又不会顶掉格式提示词的位置。
+    /// 记忆块必须**并进同一条 system**：严格网关（vLLM/Qwen）只允许一条 system，
+    /// 第二条即使紧挨着也会 400 `System message must be at the beginning.`。
     #[test]
-    fn memory_block_lands_right_after_the_first_system_message() {
+    fn memory_block_is_merged_into_the_first_system_message() {
         let base = build_messages(FormatId::Mermaid, AiIntent::Generate, "画个流程", None, None, &[]);
         let with = inject_memory(base, "偏好：配色用暗色");
-        assert_eq!(with.len(), 3);
+        assert_eq!(with.len(), 2);
         assert_eq!(with[0]["role"], "system");
-        assert!(with[0]["content"].as_str().unwrap().contains("Diagramon"));
-        assert_eq!(with[1]["role"], "system");
-        assert_eq!(with[1]["content"], "偏好：配色用暗色");
-        assert_eq!(with[2]["role"], "user");
+        let sys = with[0]["content"].as_str().unwrap();
+        assert!(sys.contains("Diagramon"), "格式提示词不能被顶掉：{sys}");
+        assert!(sys.contains("偏好：配色用暗色"), "记忆块要进系统指令区：{sys}");
+        assert_eq!(with[1]["role"], "user");
+        assert_eq!(system_count(&with), 1);
     }
 
     /// 空块 = 原样返回。这条很重要：**关掉记忆时请求体必须与以前一模一样**，
@@ -863,7 +881,7 @@ mod tests {
         assert_eq!(inject_memory(base.clone(), "   \n  "), base);
     }
 
-    /// 记忆与历史同时在场时的相对顺序：system(格式) → system(记忆) → 历史 → 本轮 user。
+    /// 记忆与历史同时在场时的相对顺序：system(格式+记忆) → 历史 → 本轮 user。
     #[test]
     fn memory_and_history_stack_in_the_documented_order() {
         let with_hist = build_messages_with_history(
@@ -876,12 +894,25 @@ mod tests {
             &[],
         );
         let full = inject_memory(with_hist, "偏好：配色用暗色");
-        assert_eq!(full.len(), 4);
+        assert_eq!(full.len(), 3);
         assert_eq!(full[0]["role"], "system");
-        assert!(full[0]["content"].as_str().unwrap().contains("Diagramon"), "格式提示词要在最前");
-        assert_eq!(full[1]["content"], "偏好：配色用暗色");
-        assert_eq!(full[2]["content"], "先画一张");
-        assert_eq!(full[3]["role"], "user");
+        let sys = full[0]["content"].as_str().unwrap();
+        assert!(sys.contains("Diagramon"), "格式提示词要在最前：{sys}");
+        assert!(sys.contains("偏好：配色用暗色"), "{sys}");
+        assert_eq!(full[1]["content"], "先画一张");
+        assert_eq!(full[2]["role"], "user");
+        assert_eq!(system_count(&full), 1);
+    }
+
+    /// 记忆与配色在同一条管线里连续注入两次 —— 结果仍只能有一条 system。
+    #[test]
+    fn repeated_injection_keeps_a_single_system_message() {
+        let base = build_messages(FormatId::Mermaid, AiIntent::Generate, "画个流程", None, None, &[]);
+        let with = inject_memory(inject_memory(base, "偏好：暗色"), "配色规范：pine");
+        assert_eq!(system_count(&with), 1);
+        let sys = with[0]["content"].as_str().unwrap();
+        assert!(sys.contains("偏好：暗色"), "{sys}");
+        assert!(sys.contains("配色规范：pine"), "{sys}");
     }
 
     #[test]
