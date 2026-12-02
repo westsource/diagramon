@@ -3595,7 +3595,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "3.17.1"
+version = "3.17.2"
 dependencies = [
  "keyring",
  "platform",
