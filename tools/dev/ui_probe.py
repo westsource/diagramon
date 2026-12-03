@@ -812,6 +812,41 @@ def main() -> int:
         except Exception as e:
             fails.append(f"鹰眼开关断言解析失败：{e} / {toggle}")
 
+        # ---- 断言 4b5：重渲染不得让鹰眼闪动 ----
+        # 用户报（2026-12-02）：开着鹰眼改 Mermaid 源码时鹰眼每次重渲染都闪一下。
+        # 根因是文本图每次重渲染都走 exitCanvas()，那里无条件 minimap.clear()。
+        flicker = ev(
+            "(async () => {"
+            "  const wait = (ms) => new Promise(r => setTimeout(r, ms));"
+            "  const mm = document.getElementById('minimap');"
+            "  const d = DGM.state.activeDoc();"
+            "  const body = String(d.body || '');"
+            "  const changes = [];"
+            "  let prev = mm.hidden;"
+            "  const ob = new MutationObserver(() => {"
+            "    if (mm.hidden !== prev) { changes.push(mm.hidden); prev = mm.hidden; }"
+            "  });"
+            "  ob.observe(mm, { attributes: true, attributeFilter: ['hidden'] });"
+            "  for (let k = 0; k < 2; k++) {"
+            "    await DGM.state.setBodyNow(d.id, body + '\\n  Flicker' + k + '[f' + k + ']');"
+            "    DGM.editor.loadActive();"
+            "    await DGM.preview.render();"
+            "    await wait(500);"
+            "  }"
+            "  ob.disconnect();"
+            "  return JSON.stringify({ changes, hidden: mm.hidden });"
+            "})()"
+        )
+        log(f"鹰眼（重渲染稳定性）: {flicker}")
+        try:
+            fl = json.loads(flicker or "{}")
+            if fl.get("changes"):
+                fails.append(f"重渲染时鹰眼发生了隐藏/显示闪动：{flicker}")
+            if fl.get("hidden"):
+                fails.append(f"内容仍在视口外，重渲染后鹰眼不应隐藏：{flicker}")
+        except Exception as e:
+            fails.append(f"鹰眼闪动断言解析失败：{e} / {flicker}")
+
         # 收尾：关掉探针自己建的文档，恢复会话到断言前的那份并等它重渲染完
         ev(
             "(async () => {"

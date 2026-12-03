@@ -256,13 +256,16 @@ window.DGM = window.DGM || {};
   /** 从画布承载面切回页内舞台（SVG）。 */
   function exitCanvas() {
     const { stage, viewport } = nodes();
+    const wasCanvas = canvasMode;
     canvasMode = false;
     if (stage) stage.hidden = false;
     if (viewport) viewport.classList.remove("is-canvas-host");
     const ct = $("#canvas-tools");
     if (ct) ct.classList.remove("is-canvas");
     if (DGM.canvas) DGM.canvas.hide();
-    if (DGM.minimap) DGM.minimap.clear();
+    // 只有**真的从画布面切回来**才清鹰眼。文本图每次重渲染也会走 exitCanvas，
+    // 无条件 clear() 会让鹰眼在每敲一次字时先隐藏、挂完新图再显示 —— 用户看到的就是闪动。
+    if (wasCanvas && DGM.minimap) DGM.minimap.clear();
   }
 
   function clearStage() {

@@ -807,6 +807,12 @@ window.DGM = window.DGM || {};
   }
 
   function setCanvas(fmt) {
+    // 同一块画布面重复进入（画布自己回写正文 → doc:changed → 预览重渲染）不能重置状态：
+    // 否则 hideRoot + 重新轮询会让鹰眼在画布每次改动时闪一下。切换画布格式时才重建。
+    if (mode === "canvas" && format === fmt) {
+      if (enabled) startPoll();
+      return;
+    }
     mode = "canvas";
     format = fmt;
     textSvg = null;
