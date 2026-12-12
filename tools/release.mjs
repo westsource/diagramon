@@ -685,6 +685,24 @@ async function preflight() {
   if (!existsSync(notesFile())) die(`缺少发布说明：docs/release-notes/${TAG}.md。从 docs/release-notes/TEMPLATE.md 复制一份写好再发。`);
   const notes = readFileSync(notesFile(), "utf8");
   for (const need of ["# 中文", "# English"]) if (!notes.includes(need)) die(`发布说明缺少 "${need}" 段 —— Release 说明一律中英双语。`);
+  // 常设规则（2026-12-12 用户指定，**直到用户明确取消**）：3.14.5 / 3.15.0 的内置更新公钥
+  // 被改坏一个字符，这两版客户端无法验证任何更新包（The signature verification failed），
+  // 收不到自动更新。每个版本的发布说明都必须带这条手动升级警告 —— 中英正文各一段，
+  // 且「摘要：」行（latest.json notes / 升级弹窗唯一可见文案）也要带。
+  // 取消方式：用户明确说取消后，删掉本段校验与 TEMPLATE.md 里的对应模板段。
+  {
+    const zhWarn = notes.includes("3.14.5") && notes.includes("3.15.0") && notes.includes("The signature verification failed");
+    if (!zhWarn) die(`发布说明缺少 3.14.5 / 3.15.0 手动升级警告（常设规则）：这两版更新公钥损坏、收不到自动更新，每版必须说明。从 TEMPLATE.md 复制对应段。`);
+    const enPart = notes.split("# English")[1] || "";
+    if (!(enPart.includes("3.14.5") && enPart.includes("3.15.0") && enPart.includes("The signature verification failed"))) {
+      die(`发布说明的 # English 段缺少 3.14.5 / 3.15.0 手动升级警告（常设规则，中英都要）。`);
+    }
+    const sumLine = notes.match(/^(?:摘要|summary)[:：]\s*(.+)$/im)?.[1] || "";
+    if (!(sumLine.includes("3.14.5") && sumLine.includes("3.15.0"))) {
+      die(`「摘要：」行缺少 3.14.5 / 3.15.0 手动升级提示（常设规则）：升级弹窗只显示摘要，正文里的警告用户看不到。`);
+    }
+    log(`✓ 常设警告在位：3.14.5 / 3.15.0 手动升级（中英正文 + 摘要行）`);
+  }
   if (opts.linux) {
     for (const need of ["{{appimage_url}}", "{{deb_url}}"]) {
       if (!notes.includes(need)) die(`发布说明缺少 ${need} —— Linux 包只在 GitHub Release 附件里，正文必须给直链`);

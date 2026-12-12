@@ -29,7 +29,7 @@ node tools/release.mjs --help
 **发版前你必须准备好的两样东西**（脚本会拒绝，不会替你写）：
 
 1. `Cargo.toml`（工作区）的 `version` 改成目标版本**并提交**，然后 `cargo update -w` 刷新 Cargo.lock 一起提交 —— **版本号唯一真源就是它**。`tauri.conf.json` 里**不存版本**（删掉后 Tauri/updater/关于对话框全读 `CARGO_PKG_VERSION`，见 tauri-codegen context.rs:255）。曾经两处各存一份、发版只改 conf ⇒ 3.0.1–3.0.3 的安装包「关于」窗口全显示 3.0.0；
-2. `docs/release-notes/v<版本>.md` —— 从 `docs/release-notes/TEMPLATE.md` 复制，**必须含 `# 中文` 与 `# English` 两段**，且正文里要有 `{{setup_url}}`（Gitee 不传附件，正文必须有能点的链接）。
+2. `docs/release-notes/v<版本>.md` —— 从 `docs/release-notes/TEMPLATE.md` 复制，**必须含 `# 中文` 与 `# English` 两段**，且正文里要有 `{{setup_url}}`（Gitee 不传附件，正文必须有能点的链接）。**常设规则（2026-12-12 用户指定，直到用户明确取消）**：每版必须带「3.14.5 / 3.15.0 用户请手动下载更新」警告（这两版内置更新公钥损坏一个字符，无法验证任何更新包，检查更新报 `The signature verification failed`）——**中英正文各一段 + 「摘要：」行也要带**（升级弹窗只显示摘要，正文警告用户看不到）。模板已含这三处，preflight 逐处校验，缺任何一处直接拒绝发版。取消时：删 release.mjs preflight 的常设校验段 + TEMPLATE.md 对应段。
 
 ### 七条红线（脚本逐条校验，别绕过）
 

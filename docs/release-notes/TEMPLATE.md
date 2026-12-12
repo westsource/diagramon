@@ -12,7 +12,7 @@
 >
 > 第一行 `摘要：` 的内容会进 `latest.json` 的 `notes` 字段（更新对话框里显示的那句话），写一句话就够。
 
-摘要：一句话说清这个版本是什么（会进 latest.json 的 notes）。
+摘要：一句话说清这个版本是什么（会进 latest.json 的 notes）。⚠️ 3.14.5 / 3.15.0 用户须手动下载安装本版（这两版内置更新公钥损坏，收不到自动更新）。
 
 > 本页中英双语：中文在前，英文在后。 / Bilingual release notes: Chinese first, English below.
 
@@ -21,6 +21,16 @@
 # 中文
 
 **Diagramon {{version}}** 是……（一句话定位这个版本）
+
+<!-- 常设规则（2026-12-12 用户指定，直到用户明确取消）：下面这段警告每版必带，
+     release.mjs preflight 会校验（中英正文 + 摘要行三处都要）。取消时连同脚本校验一起删。 -->
+
+### ⚠️ 3.14.5 / 3.15.0 用户请手动下载更新
+
+**3.14.5 与 3.15.0 内置的更新公钥被改坏了一个字符**，这两个版本的客户端无法验证任何更新包
+（检查更新会报 `The signature verification failed`），因此**收不到也不会自动安装本版**。
+如果你正在使用这两个版本，请手动下载并安装一次 {{version}}；装上之后，自动更新恢复。
+3.14.4 及更早版本不受影响，可照常通过「帮助 → 检查更新」升级。
 
 ### 下载
 
@@ -75,6 +85,15 @@ Diagramon 是一款**本地优先**的多格式图表编辑器：Mermaid / Graph
 # English
 
 **Diagramon {{version}}** is …（one sentence）
+
+### ⚠️ Users on 3.14.5 / 3.15.0 must update manually
+
+**The built-in updater public key in 3.14.5 and 3.15.0 was corrupted by one character.** Clients on
+these two versions cannot verify any update package ("Check for updates" reports
+`The signature verification failed`), so they **will not receive or auto-install this release**.
+If you are on either version, download and install {{version}} once manually; auto-update works
+again afterwards. Versions 3.14.4 and earlier are unaffected and can update normally via
+**Help → Check for updates**.
 
 ### Downloads
 
