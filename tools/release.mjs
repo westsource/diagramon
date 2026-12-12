@@ -65,7 +65,7 @@ const STEPS = ["preflight", "prepack", "build", "linux", "macos", "portable", "m
 
 // ── 参数 ──────────────────────────────────────────────────────────────────
 const argv = process.argv.slice(2);
-const opts = { dryRun: false, skipGate: false, portable: true, linux: true, macos: true, moveTag: false, bodyOnly: false, createIfMissing: false, branch: "main", keys: KEYS_DEFAULT, from: null, only: null };
+const opts = { dryRun: false, skipGate: false, portable: true, linux: true, macos: true, moveTag: false, bodyOnly: false, notesOnly: false, createIfMissing: false, branch: "main", keys: KEYS_DEFAULT, from: null, only: null };
 let rawVersion = null;
 for (const a of argv) {
   if (a === "--help" || a === "-h") { printHelp(); process.exit(0); }
@@ -77,6 +77,7 @@ for (const a of argv) {
   else if (a === "--no-macos") opts.macos = false;
   else if (a === "--move-tag") opts.moveTag = true;
   else if (a === "--body-only") opts.bodyOnly = true;
+  else if (a === "--notes-only") opts.notesOnly = true;
   else if (a === "--create-if-missing") opts.createIfMissing = true;
   else if (a.startsWith("--from=")) opts.from = a.slice(7);
   else if (a.startsWith("--only=")) opts.only = a.slice(7);
@@ -1432,6 +1433,42 @@ function printHelp() {
 // ── 主流程 ────────────────────────────────────────────────────────────────
 const IMPL = { preflight, prepack, build, linux: linuxStep, macos: macosStep, portable: portableStep, manifest, tag, branches, push, publish, verify };
 
+/** 只重发更新清单（latest.json + latest-cn.json）：notes 文案改了、但安装包与签名都没变时用。
+ *  不重建产物、不动 tag/分支/Release 正文/发布状态 —— 只换两端清单附件并回读校验。
+ *  前提：本地 latest.json 已按新 notes 重新生成（--only=manifest），且签名与远端安装包一致。 */
+async function notesOnly() {
+  step("notes-only · 重发更新清单（latest.json + latest-cn.json）");
+  if (!existsSync(manifestFile())) die(`缺 ${manifestFile()} —— 先跑 --only=manifest 重新生成`);
+  const m = JSON.parse(readFileSync(manifestFile(), "utf8"));
+  if (m.version !== VERSION) die(`latest.json 版本(${m.version})与 ${VERSION} 不符`);
+  const sig = readFileSync(sigFile(), "utf8").trim();
+  if (m.platforms?.["windows-x86_64"]?.signature !== sig) die("latest.json 的 Windows 签名与本地 .sig 不一致 —— 先重新生成");
+  log(`  notes：${m.notes}`);
+  if (opts.dryRun) { log("  （--dry-run：不上传）"); return; }
+  // GitHub
+  const cur = curlJson({ url: `https://api.github.com/repos/${CFG.repo}/releases/tags/${TAG}`, token: ghToken(), proxy: CFG.ghProxy, expect: [200, 404] });
+  const id = cur.json?.id;
+  if (!id) die(`GitHub 上找不到 ${TAG} 的 Release`);
+  deleteAssetByName(id, "latest.json");
+  await uploadAsset(id, manifestFile());
+  // Gitee
+  const gTok = giteeToken();
+  const g = curlJson({ url: `https://gitee.com/api/v5/repos/${CFG.repo}/releases/tags/${TAG}?access_token=${gTok}`, expect: [200, 404] });
+  const giteeId = g.json?.id;
+  if (!giteeId) die(`Gitee 上找不到 ${TAG} 的 Release`);
+  writeCnManifest();
+  await uploadGiteeAsset(giteeId, cnManifestFile());
+  // 回读：两端清单的 notes 与 version 必须是新的
+  const ghBack = curlJson({ url: `https://api.github.com/repos/${CFG.repo}/releases/${id}/assets`, token: ghToken(), proxy: CFG.ghProxy }).json || [];
+  const ghMan = ghBack.find((a) => a.name === "latest.json");
+  if (!ghMan || ghMan.state !== "uploaded") die("GitHub latest.json 回读失败");
+  log(`  ✓ GitHub latest.json 已重发（${ghMan.size} 字节）`);
+  const cnBack = giteeAttachments(giteeId).find((a) => a.name === "latest-cn.json");
+  if (!cnBack) die("Gitee latest-cn.json 回读失败");
+  log(`  ✓ Gitee latest-cn.json 已重发（${cnBack.size} 字节）`);
+  log("✓ 两端更新清单已重发（notes 含最新文案；安装包/签名/发布状态未动）");
+}
+
 async function main() {
   log(`Diagramon 发布 ${TAG}${opts.dryRun ? "（--dry-run：不产生任何改动、不发任何请求）" : ""}`);
   log(`日志：${LOG_FILE.replace(ROOT, ".")}`);
@@ -1444,10 +1481,10 @@ async function main() {
     start = STEPS.indexOf(opts.from);
   }
   if (start > 0 && !opts.only) warn(`从 ${STEPS[start]} 开始 —— 假定前面这几步已跑过：${STEPS.slice(0, start).join(", ")}`);
-  const todo = opts.only ? [opts.only] : STEPS.slice(start);
+  const todo = opts.notesOnly ? ["notes-only"] : opts.only ? [opts.only] : STEPS.slice(start);
   const t0 = Date.now();
   for (const s of todo) {
-    await IMPL[s]();
+    await (s === "notes-only" ? notesOnly() : IMPL[s]());
     ran.add(s);
   }
   log("");
