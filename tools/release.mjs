@@ -24,7 +24,7 @@
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import {
-  appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync,
+  appendFileSync, closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync,
   readdirSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve, basename } from "node:path";
@@ -264,6 +264,31 @@ async function uploadAsset(releaseId, file) {
   }
 }
 
+/** 本地文件 sha256（流式读，360MB 的 macOS 包不必一次读进内存）。 */
+async function sha256File(file) {
+  const h = createHash("sha256");
+  for await (const chunk of createReadStream(file)) h.update(chunk);
+  return h.digest("hex");
+}
+/** 下载远端附件到临时文件算 sha256；失败返回 null（调用方按不一致处理，CT-13）。 */
+async function remoteAssetSha256(url, tag, proxy) {
+  const dest = join(TMP_DIR, `idem-${tag}`);
+  const args = ["-sSL", "--max-time", String(UPLOAD_TIMEOUT_S), "-o", dest];
+  if (proxy) args.push("--proxy", proxy);
+  args.push(url);
+  const r = capture("curl", args);
+  if (r.code !== 0 || !existsSync(dest)) {
+    warn(`回读远端附件算哈希失败（${tag}）：curl 退出码 ${r.code}`);
+    return null;
+  }
+  try { return await sha256File(dest); } finally { rmSync(dest, { force: true }); }
+}
+/** 幂等跳过判据（CT-13）：同名+同字节数只是候选，还要 sha256 一致才跳过上传。
+ *  远端哈希拿不到（null）⇒ 不跳过，删旧重传（fail-closed）。纯函数，供探针验证。 */
+function assetIdempotentHit(remote, localSize, remoteSha, localSha) {
+  return !!remote && remote.size === localSize && remoteSha != null && remoteSha === localSha;
+}
+
 // ── Gitee 国内更新镜像 ────────────────────────────────────────────────────
 //
 // Gitee 只承担"国内能下到的安装包 + 一份清单"，不传便携 ZIP / .sig：
@@ -297,13 +322,20 @@ function deleteGiteeAttachment(releaseId, asset) {
 async function uploadGiteeAsset(releaseId, file) {
   const name = basename(file);
   if (opts.dryRun) { log(`  （--dry-run：上传 Gitee ${name}）`); return; }
-  // 断点续跑：已完整上传（同名且字节数一致）直接跳过。Gitee 配额只有 1 GiB，
-  // 重跑时把 360MB 的 macOS 附件全部删了再传一遍既慢又容易在中途撞配额。
+  // 断点续跑：已完整上传（同名、同字节数**且 sha256 一致**）才跳过（CT-13）。
+  // Gitee 配额只有 1 GiB，重跑时不该把 360MB 的 macOS 附件全删了重传；但只比同名同大小
+  // 不够 —— 残留的旧版内容会配新版签名发出去、验签失败断更新，所以命中时下载远端本体
+  // 算哈希比对（只在"同名同大小"命中时发生，大包下载慢但可接受）。
   const atts = giteeAttachments(releaseId);
   const same = atts.find((x) => x.name === name);
-  if (same && same.size === statSync(file).size) {
-    log(`  ✓ Gitee 已存在且大小一致，跳过上传：${name}`);
-    return;
+  const localSize = statSync(file).size;
+  if (same && same.size === localSize) {
+    const remoteSha = await remoteAssetSha256(same.browser_download_url, `gitee-${name}`, null);
+    if (assetIdempotentHit(same, localSize, remoteSha, await sha256File(file))) {
+      log(`  ✓ Gitee 已存在且内容一致，跳过上传：${name}`);
+      return;
+    }
+    warn(`Gitee 同名附件 ${name} 内容不一致（或回读失败）—— 删旧重传`);
   }
   // 重跑时先删同名残留：Gitee 同名附件会直接报错
   for (const a of atts.filter((x) => x.name === name)) {
@@ -358,7 +390,34 @@ function writeCnManifest() {
   log(`  ✓ 生成 ${basename(cnManifestFile())}（url → Gitee）`);
   return manifest;
 }
-/** 只保留最近 N 个带安装包的 Gitee Release；更老的删掉安装包与 latest-cn.json。
+/** "带安装包"判据（CT-14）：Windows setup 或 macOS dmg / 更新包（含 .sig）。
+ *  原来只认 -setup.exe ⇒ 只有 macOS 附件的 release 永不进清理，360MB/版无限累积撞配额。 */
+function isGiteeInstaller(name) {
+  return /-setup\.exe$/i.test(name) || /\.dmg$/i.test(name) || /\.app\.tar\.gz(\.sig)?$/i.test(name);
+}
+/** tag 语义版本（v?主.次.补丁）；解析不出返回 null。 */
+function tagVersion(tag) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(String(tag || ""));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+/** 升序比较；解析不出的 tag 视为最老（清理时先删它们）。 */
+function compareTagVersion(a, b) {
+  const va = tagVersion(a); const vb = tagVersion(b);
+  if (!va && !vb) return 0;
+  if (!va) return -1;
+  if (!vb) return 1;
+  for (let i = 0; i < 3; i++) if (va[i] !== vb[i]) return va[i] - vb[i];
+  return 0;
+}
+/** 挑出"带安装包"的 release，按 tag 语义版本降序（CT-14：created_at 是创建时间，
+ *  重发/编辑过的老 release 可能 created_at 较新，会把真正最新版挤出保留名单）。纯函数，供探针。 */
+function rankInstallerReleases(entries) {
+  return entries
+    .filter(({ atts }) => atts.some((a) => isGiteeInstaller(a.name)))
+    .sort((a, b) => compareTagVersion(b.rel.tag_name, a.rel.tag_name));
+}
+
+/** 只保留最近 N 个带安装包的 Gitee Release（按 tag 语义版本排序，CT-14）；更老的删掉安装包（Windows/macOS）与 latest-cn.json。
  *
  * 判据**必须读每个 release 的 attach_files**，不能看列表接口的 `assets`：
  * 2026-10-25 实测列表接口里旧 release 的 `assets` 为空（或没有 name），于是
@@ -380,18 +439,19 @@ function pruneGiteeInstallers() {
     releases.push(...batch);
     if (batch.length < 100) break;
   }
-  const withSetup = [];
+  const entries = [];
   for (const rel of releases) {
-    let atts = [];
-    try { atts = giteeAttachments(rel.id); } catch (e) { warn(`读 Gitee 附件失败（${rel.tag_name}）：${e.message}`); continue; }
-    if (atts.some((a) => a.name.endsWith("-setup.exe"))) withSetup.push({ rel, atts });
+    const atts = giteeAttachments(rel.id);
+    // 读失败不能静默跳过（CT-14）：被跳过的 release 不参与排序，可能把本该保留的挤出前 N。
+    if (!Array.isArray(atts)) die(`读 Gitee 附件失败（${rel.tag_name}）—— 无法安全排序清理，中止`);
+    entries.push({ rel, atts });
   }
-  withSetup.sort((a, b) => Date.parse(b.rel.created_at || 0) - Date.parse(a.rel.created_at || 0));
+  const withSetup = rankInstallerReleases(entries);
   let deleted = 0;
   let freed = 0;
   for (const { rel, atts } of withSetup.slice(GITEE_KEEP_INSTALLERS)) {
     for (const a of atts) {
-      if (a.name.endsWith("-setup.exe") || a.name === "latest-cn.json") {
+      if (isGiteeInstaller(a.name) || a.name === "latest-cn.json") {
         try {
           deleteGiteeAttachment(rel.id, a);
           deleted++;
@@ -402,6 +462,17 @@ function pruneGiteeInstallers() {
   }
   log(`  ✓ 已按保留 ${GITEE_KEEP_INSTALLERS} 个安装包清理 Gitee（删除 ${deleted} 个附件，释放 ${(freed / 1048576).toFixed(1)} MB）`);
 }
+
+/** Gitee 不支持 Range（会回 200 全文件），所以只取头：跟随重定向后取**最后一段**的 content-length。 */
+function giteeRemoteSize(url, tagName) {
+  const hdrFile = join(TMP_DIR, `gitee-head-${tagName}-${VERSION}.txt`);
+  capture("curl", ["-sS", "-I", "-L", "--max-time", "180", "-D", hdrFile, "-o",
+    join(TMP_DIR, `gitee-head-${tagName}-${VERSION}.bin`), url]);
+  const hdrs = existsSync(hdrFile) ? readFileSync(hdrFile, "utf8") : "";
+  const cls = [...hdrs.matchAll(/^content-length:\s*(\d+)/gim)].map((m) => Number(m[1]));
+  return cls.length ? cls[cls.length - 1] : null;
+}
+
 /** 回读 Gitee：附件存在、清单签名与本地一致、安装包字节数一致。 */
 function verifyGitee(releaseId) {
   const atts = giteeAttachments(releaseId);
@@ -437,17 +508,19 @@ function verifyGitee(releaseId) {
       if (!String(pl.url || "").includes(`/releases/download/${TAG}/`) || !String(pl.url).includes(tarName)) {
         die(`Gitee 清单 ${key} 的 url 不对：${pl.url}`);
       }
+      // 本体字节数回读（CT-13）：照 Windows setup 的口径 —— 不一致 die，签名与产物必须成对。
+      const att = atts.find((a) => a.name === tarName);
+      const remoteSize = giteeRemoteSize(att.browser_download_url, key);
+      const localSize = statSync(join(macosDir(), tarName)).size;
+      if (remoteSize == null) warn(`拿不到 Gitee ${key} 更新包长度，跳过字节数核对`);
+      else if (remoteSize !== localSize) die(`Gitee ${key} 更新包 ${remoteSize} 字节 ≠ 本地 ${localSize} 字节`);
+      else log(`✓ Gitee ${key} 更新包字节数与本地一致（${localSize}）`);
     }
     log("✓ Gitee macOS：附件齐全，darwin 签名与下载 URL 均指向本版");
   }
 
-  // Gitee 不支持 Range（会回 200 全文件），所以只取头：跟随重定向后取**最后一段**的 content-length
-  const hdrFile = join(TMP_DIR, `gitee-head-${VERSION}.txt`);
-  capture("curl", ["-sS", "-I", "-L", "--max-time", "180", "-D", hdrFile, "-o",
-    join(TMP_DIR, `gitee-head-${VERSION}.bin`), exe.browser_download_url]);
-  const hdrs = existsSync(hdrFile) ? readFileSync(hdrFile, "utf8") : "";
-  const cls = [...hdrs.matchAll(/^content-length:\s*(\d+)/gim)].map((m) => Number(m[1]));
-  const remoteSize = cls.length ? cls[cls.length - 1] : null;
+  // Gitee 不支持 Range（会回 200 全文件），只取头核对字节数（见 giteeRemoteSize）。
+  const remoteSize = giteeRemoteSize(exe.browser_download_url, "setup");
   const localSize = statSync(setupExe()).size;
   if (remoteSize == null) warn("拿不到 Gitee 安装包长度，跳过字节数核对");
   else if (remoteSize !== localSize) die(`Gitee 安装包 ${remoteSize} 字节 ≠ 本地 ${localSize} 字节`);
@@ -530,8 +603,11 @@ function debFile() { return linuxFile(/\.deb$/i); }
  * 后把 6 个文件拷进 `var/macos/<版本>/`（或 DGM_MACOS_DIR 指定的目录）：
  *   Diagramon_<版本>_universal.dmg
  *   Diagramon_<版本>_aarch64.dmg
- *   Diagramon.app.tar.gz               + .sig   （Universal 更新包）
+ *   Diagramon_<版本>_universal.app.tar.gz + .sig   （Universal 更新包）
  *   Diagramon_<版本>_aarch64.app.tar.gz + .sig   （Apple Silicon 更新包）
+ * Tauri 的 Universal 更新包默认产物名是 Diagramon.app.tar.gz（不带版本），拷入时
+ * **必须改名**成上面的带版本名（CT-13：不带版本的同名文件会让"同名同大小"幂等命中
+ * 残留旧内容）；缺件 die，不做旧名兼容。
  * 本脚本只做签名校验、写清单、上传，不尝试在 Windows 上编译 macOS。
  */
 function macosDir() {
@@ -541,8 +617,8 @@ function macosNames() {
   return {
     universalDmg: `Diagramon_${VERSION}_universal.dmg`,
     armDmg: `Diagramon_${VERSION}_aarch64.dmg`,
-    universalTar: "Diagramon.app.tar.gz",
-    universalSig: "Diagramon.app.tar.gz.sig",
+    universalTar: `Diagramon_${VERSION}_universal.app.tar.gz`,
+    universalSig: `Diagramon_${VERSION}_universal.app.tar.gz.sig`,
     armTar: `Diagramon_${VERSION}_aarch64.app.tar.gz`,
     armSig: `Diagramon_${VERSION}_aarch64.app.tar.gz.sig`,
   };
@@ -1139,30 +1215,36 @@ async function publish() {
     log(`  新建草稿 Release id=${id}`);
   }
   // 换产物 = 先删同名旧附件（否则同名上传会失败）。
-  // 断点续跑：已完整上传（state=uploaded 且字节数一致）的附件直接跳过 —— 否则网络一抖，
-  // 重跑一次就要把 300MB 全部重传一遍（2026-11-20 实测重传三次）。
+  // 断点续跑：已完整上传（state=uploaded、字节数一致**且 sha256 一致**，CT-13）的附件直接跳过 ——
+  // 否则网络一抖，重跑一次就要把 300MB 全部重传一遍（2026-11-20 实测重传三次）。
   if (!opts.dryRun && id) {
     const files = [setupExe(), sigFile(), manifestFile()];
     if (opts.portable) files.push(portableZip());
     if (opts.linux) files.push(appImage(), appImageSig(), debFile());
     if (opts.macos) files.push(...macGithubFiles());
     const mine = new Set(files.filter(Boolean).map((f) => basename(f)));
-    const byName = new Map();
     const assets = curlJson({ url: `https://api.github.com/repos/${CFG.repo}/releases/${id}/assets`, token: ghToken(), proxy: CFG.ghProxy }).json || [];
-    for (const a of assets) byName.set(a.name, a);
+    const verified = new Set();
     for (const a of assets) {
       if (!mine.has(a.name)) continue;
       const want = files.find((f) => f && basename(f) === a.name);
-      if (a.state === "uploaded" && statSync(want).size === a.size) continue;
+      const localSize = statSync(want).size;
+      if (a.state === "uploaded" && a.size === localSize) {
+        // 同名同大小不再直接跳过（CT-13）：下载远端本体算 sha256，一致才保留。
+        const remoteSha = await remoteAssetSha256(a.browser_download_url, `gh-${a.name}`, CFG.ghProxy);
+        if (assetIdempotentHit(a, localSize, remoteSha, await sha256File(want))) {
+          verified.add(a.name);
+          continue;
+        }
+        warn(`GitHub 同名附件 ${a.name} 内容不一致（或回读失败）—— 删旧重传`);
+      }
       log(`  删旧附件 ${a.name}（id ${a.id}，state=${a.state}）`);
       curlJson({ method: "DELETE", url: `https://api.github.com/repos/${CFG.repo}/releases/assets/${a.id}`, token: ghToken(), proxy: CFG.ghProxy, expect: [204] });
-      byName.delete(a.name);
     }
     for (const f of files) {
       if (!f) continue;
-      const have = byName.get(basename(f));
-      if (have && have.state === "uploaded" && have.size === statSync(f).size) {
-        log(`  ✓ 已存在且大小一致，跳过上传：${basename(f)}`);
+      if (verified.has(basename(f))) {
+        log(`  ✓ 已存在且内容一致，跳过上传：${basename(f)}`);
         continue;
       }
       await uploadAsset(id, f);

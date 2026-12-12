@@ -1592,13 +1592,29 @@ fn apply_dot(
     // **图外**并拦腰截断那条注释 —— `digraph { … }` 之后跟一句 `# 备注：{v1} 生成`
     // 就会产出语法错。改成花括号配平：跳过字符串 / HTML / 各种注释，取深度归零的那个 `}`。
     match dot_closing_brace(&out) {
-        Some(pos) => out.insert_str(pos, &block),
+        Some(pos) => {
+            // 单行文档（`digraph G { a -> b }`）：收尾 `}` 与内容同行。色块的 begin/end
+            // 标记必须**独占一行**，否则下一轮 strip_block 按行首认不出它，色块越积越多、
+            // clear 也清不干净（审计 2026-12-07 CC-6）。所在行已有内容就先补换行。
+            let line_start = out[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let mut ins = String::new();
+            if !out[line_start..pos].trim().is_empty() {
+                ins.push('\n');
+            }
+            ins.push_str(&block);
+            out.insert_str(pos, &ins);
+        }
         None => {
             if !out.ends_with('\n') {
                 out.push('\n');
             }
             out.push_str(&block);
         }
+    }
+    // strip_block 按行重建会补一个收尾换行；原文没有收尾换行（单行文档）时去掉它，
+    // 否则第二次配色会因这一个换行判成"变了"，幂等被破坏（审计 2026-12-07 CC-6）。
+    if !body.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
     }
     Ok(PaletteApplyRes { changed: out != body, body: out, applied, skipped, styles_removed })
 }
@@ -1647,27 +1663,9 @@ struct D2Edge {
 ///
 /// 只切**引号外**的第一个冒号：D2 的 id 允许带冒号（引号里），而标签里也可能有冒号。
 fn d2_block_head_key(head: &str) -> String {
-    let mut in_quote = false;
-    let mut escaped = false;
-    let mut colon = None;
-    for (i, c) in head.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' if in_quote => escaped = true,
-            '"' => in_quote = !in_quote,
-            ':' if !in_quote => {
-                colon = Some(i);
-                break;
-            }
-            _ => {}
-        }
-    }
-    head[..colon.unwrap_or(head.len())]
+    let colon = crate::d2syntax::first_unquoted(head, ':').unwrap_or(head.len());
+    crate::d2syntax::strip_one_quote_pair(head[..colon].trim())
         .trim()
-        .trim_matches('"')
         .to_string()
 }
 
@@ -1683,9 +1681,10 @@ fn d2_touch(
     line: u32,
     groups: &[String],
 ) -> usize {
-    // 裸名（不含外层引号）：文档里 `"my node": 甲` 的左侧带引号，而引用名由 `d2_id`
+    // 裸名（剥**一对**外层引号）：文档里 `"my node": 甲` 的左侧带引号，而引用名由 `d2_id`
     // 统一决定 —— 不剥就会得到双重引号 `""my node""`。查重也按裸名走。
-    let id = id.trim_matches('"');
+    // 只剥一对（审计 2026-12-07 CC-9）：`""a""` 的真名是 `"a"`，剥成 `a` 会与真节点对不上。
+    let id = crate::d2syntax::strip_one_quote_pair(id);
     if let Some(&i) = idx_of.get(id) {
         return i;
     }
@@ -1728,7 +1727,7 @@ fn d2_record_path(
         .map(|s| {
             d2_find_node(out, idx_of, s)
                 .map(|i| out[i].path.clone())
-                .unwrap_or_else(|| crate::d2syntax::d2_id(s.trim_matches('"')))
+                .unwrap_or_else(|| crate::d2syntax::d2_id(crate::d2syntax::strip_one_quote_pair(s)))
         })
         .collect();
     for (i, w) in resolved.windows(2).enumerate() {
@@ -1748,13 +1747,13 @@ fn d2_find_node(
     idx_of: &std::collections::HashMap<String, usize>,
     seg: &str,
 ) -> Option<usize> {
-    let bare = seg.trim_matches('"');
+    let bare = crate::d2syntax::strip_one_quote_pair(seg);
     if let Some(&i) = idx_of.get(bare) {
         return Some(i);
     }
     let normalized = if bare.contains('.') {
         bare.split('.')
-            .map(|p| crate::d2syntax::d2_id(p.trim().trim_matches('"')))
+            .map(|p| crate::d2syntax::d2_id(crate::d2syntax::strip_one_quote_pair(p.trim())))
             .collect::<Vec<_>>()
             .join(".")
     } else {
@@ -1817,7 +1816,10 @@ fn d2_nodes(body: &str) -> D2Scan {
             // —— 一个不存在的节点路径，D2 编译直接失败。
             let head = line.trim_end_matches('{').trim();
             let name = d2_block_head_key(head);
-            let is_def = matches!(name.as_str(), "classes" | "style");
+            // 保留字块（`classes` / `vars` / `layers` / `scenarios` / `steps` / `style` …）
+            // 里面全是属性或子图定义，不是图里的节点（审计 2026-12-07 CC-3）。
+            // 与 outline / scope 共用 `d2syntax::is_keyword` 这一份真源，免得两处口径漂。
+            let is_def = crate::d2syntax::is_keyword(&name);
             if !name.is_empty() {
                 groups.push(name);
                 if is_def && def_depth == 0 {
@@ -1836,9 +1838,11 @@ fn d2_nodes(body: &str) -> D2Scan {
             }
             continue; // 定义块里的属性行
         }
-        // 只认 `左: 右` 这一种形态；没有冒号的行（`a -> b`）只登记端点
-        let (lhs, rhs) = match line.split_once(':') {
-            Some((l, r)) => (l.trim(), r.trim()),
+        // 只认 `左: 右` 这一种形态；没有冒号的行（`a -> b`）只登记端点。
+        // 切**第一个引号外的冒号**（审计 2026-12-07 CC-8）：`"a:b": x` 的冒号在引号里，
+        // 裸 split_once 会把它切成节点 `a`，真节点 `"a:b"` 一个都没上色。
+        let (lhs, rhs) = match crate::d2syntax::first_unquoted(line, ':') {
+            Some(pos) => (line[..pos].trim(), line[pos + 1..].trim()),
             None => {
                 let (path, ops) = split_d2_connection(line);
                 d2_record_path(&mut out, &mut idx_of, &mut edges, &path, &ops, (idx + 1) as u32, &groups);
@@ -1860,7 +1864,7 @@ fn d2_nodes(body: &str) -> D2Scan {
         if D2_PROPS.contains(&lhs) || D2_PROPS.iter().any(|p| lhs.starts_with(&format!("{p}.")) && !lhs.contains('.')) {
             continue;
         }
-        if lhs.contains("->") || lhs.contains("--") {
+        if crate::d2syntax::is_edge(lhs) {
             // 边：两端都是节点，冒号右边是**边标签**，别当成节点标签
             let (path, ops) = split_d2_connection(lhs);
             d2_record_path(&mut out, &mut idx_of, &mut edges, &path, &ops, (idx + 1) as u32, &groups);
@@ -1937,24 +1941,40 @@ fn split_d2_connection(text: &str) -> (Vec<String>, Vec<&'static str>) {
     let mut ops: Vec<&'static str> = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
+    // 引号内的 `->` / `--` 是 id 的一部分，不是连接符（审计 2026-12-07 CC-8）
+    let mut in_quote = false;
+    let mut escaped = false;
     while i < text.len() {
-        let op = OPS.iter().find(|op| text[i..].starts_with(**op)).copied();
-        match op {
-            Some(op) => {
-                let seg = text[start..i].trim().trim_matches('"').to_string();
-                if !seg.is_empty() {
-                    segs.push(seg);
-                }
-                ops.push(op);
-                i += op.len();
-                start = i;
+        let c = text[i..].chars().next().unwrap();
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
             }
-            None => {
-                i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-            }
+            i += c.len_utf8();
+            continue;
         }
+        if c == '"' {
+            in_quote = true;
+            i += 1;
+            continue;
+        }
+        if let Some(op) = OPS.iter().find(|op| text[i..].starts_with(**op)).copied() {
+            let seg = crate::d2syntax::strip_one_quote_pair(text[start..i].trim()).to_string();
+            if !seg.is_empty() {
+                segs.push(seg);
+            }
+            ops.push(op);
+            i += op.len();
+            start = i;
+            continue;
+        }
+        i += c.len_utf8();
     }
-    let tail = text[start..].trim().trim_matches('"').to_string();
+    let tail = crate::d2syntax::strip_one_quote_pair(text[start..].trim()).to_string();
     if !tail.is_empty() {
         segs.push(tail);
     }
@@ -3512,6 +3532,96 @@ mod tests {
         assert!(res.body.contains("正文里有个 { 花括号"), "正文被改动了：{}", res.body);
     }
 
+    /// 审计 CC-1：`|code java`（带空格的语言标记）块里的代码不能被当成节点写回。
+    #[test]
+    fn d2_code_java_block_content_is_never_treated_as_nodes() {
+        let body = "x: |code java\n    int a = 1;\n\tfoo();\n|\ny: 2\n";
+        let res = paint(body, FormatId::D2, "pine", false, PaletteMode::All).unwrap();
+        for l in res.body.lines().filter(|l| l.contains(".style.")) {
+            for bad in ["int a", "foo()", "|code", "code java"] {
+                assert!(!l.contains(bad), "代码正文被当成节点了：{bad} → {l}");
+            }
+        }
+        assert!(res.body.contains("x.style.fill:"), "开块声明的节点要上色：\n{}", res.body);
+        assert!(res.body.contains("y.style.fill:"), "块外节点要上色：\n{}", res.body);
+        // 代码缩进原样保留
+        assert!(res.body.contains("    int a = 1;") && res.body.contains("\tfoo();"), "{}", res.body);
+    }
+
+    /// 审计 CC-2：|| fence 的 markdown 表格里孤立 | 行不收块，正文不被写回。
+    /// 语义实证见 d2syntax 头注释（D2 v0.1.34 + semantics*.cjs）。
+    #[test]
+    fn d2_double_fence_markdown_table_is_not_split() {
+        let body = "x: ||md\n| a | b |\n|\n| c | d |\n||\ny: 2\n";
+        let res = paint(body, FormatId::D2, "pine", false, PaletteMode::All).unwrap();
+        for l in res.body.lines().filter(|l| l.contains(".style.")) {
+            for bad in ["| a |", "| c |", "\"|\""] {
+                assert!(!l.contains(bad), "表格正文被当成节点了：{bad} → {l}");
+            }
+        }
+        assert!(res.body.contains("x.style.fill:") && res.body.contains("y.style.fill:"), "{}", res.body);
+        assert!(res.body.contains("| a | b |") && res.body.contains("| c | d |"), "表格要原样保留：{}", res.body);
+        // 幂等
+        let twice = paint(&res.body, FormatId::D2, "pine", false, PaletteMode::All).unwrap();
+        assert_eq!(twice.body, res.body);
+    }
+
+    /// 审计 CC-2：单 | fence 下内容里的孤立 | 行**就是收尾**（与 D2 编译器一致）。
+    /// 扫描器必须如实反映：| 之后的 `there` / `y` 是结构，不是块内容。
+    #[test]
+    fn d2_single_fence_lone_pipe_closes_like_compiler() {
+        let body = "x: |md\nhi\n|\nthere: 2\ny: 3\n";
+        let scan = d2_nodes(body);
+        let ids: Vec<&str> = scan.nodes.iter().map(|n| n.id.as_str()).collect();
+        // 孤立 | 收块后，there / y 是真实节点（D2 自己也这么解析）
+        assert!(ids.contains(&"x") && ids.contains(&"there") && ids.contains(&"y"), "{ids:?}");
+        assert!(!ids.contains(&"hi"), "块内容 hi 不该是节点：{ids:?}");
+    }
+
+    /// 审计 CC-8：引号 id 内的冒号 / 箭头不是语法，写回路径逐字等于原 id 的 d2_id 形式。
+    #[test]
+    fn d2_quoted_ids_with_colon_and_arrow_round_trip() {
+        // 冒号 id
+        let body = "\"a:b\": x\nq -> \"a:b\"\n";
+        let res = paint(body, FormatId::D2, "pine", false, PaletteMode::All).unwrap();
+        assert!(res.body.contains("\"a:b\".style.fill:"), "真节点要上色：\n{}", res.body);
+        assert!(res.body.contains("(q -> \"a:b\")[0].style.stroke:"), "边引用要带引号 id：\n{}", res.body);
+        assert!(!res.body.contains("\na.style.fill:"), "不能造出假节点 a：\n{}", res.body);
+        // 箭头 id
+        let body = "\"a->b\": x\n";
+        let res = paint(body, FormatId::D2, "pine", false, PaletteMode::All).unwrap();
+        assert!(res.body.contains("\"a->b\".style.fill:"), "{}", res.body);
+        assert!(!res.body.contains("(a -> b)"), "不能造出假边：\n{}", res.body);
+        // 双减号 id
+        let body = "\"a -- b\": x\nq -- \"a -- b\"\n";
+        let res = paint(body, FormatId::D2, "pine", false, PaletteMode::All).unwrap();
+        assert!(res.body.contains("\"a -- b\".style.fill:"), "{}", res.body);
+        assert!(res.body.contains("(q -- \"a -- b\")[0].style.stroke:"), "{}", res.body);
+    }
+
+    /// 审计 CC-9：只剥一对外层引号，`""a""` 的写回路径保留内层引号。
+    #[test]
+    fn d2_double_quoted_id_keeps_inner_quotes() {
+        let scan = d2_nodes("\"\"a\"\": x\n");
+        assert_eq!(scan.nodes[0].id, "\"a\"", "真名是带内层引号的 \"a\"");
+        // d2_id 会把内层引号转义，写回路径与真节点一致
+        assert_eq!(scan.nodes[0].path, crate::d2syntax::d2_id("\"a\""));
+    }
+
+    /// 审计 CC-3：vars / layers / scenarios / steps 块里的键不是节点。
+    #[test]
+    fn d2_keyword_blocks_do_not_become_nodes() {
+        for kw in ["vars", "layers", "scenarios", "steps"] {
+            let body = format!("{kw}: {{\n  inner: {{\n    a: x\n  }}\n}}\nb: y\n");
+            let scan = d2_nodes(&body);
+            let ids: Vec<&str> = scan.nodes.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(ids, vec!["b"], "{kw} 块不该产生假节点：{ids:?}");
+            let res = paint(&body, FormatId::D2, "pine", false, PaletteMode::All).unwrap();
+            assert!(!res.body.contains(&format!("\"{kw}\".")), "不能给 {kw} 写样式：\n{}", res.body);
+            assert!(res.body.contains("b.style.fill:"), "{}", res.body);
+        }
+    }
+
     /// 审计 M-16：无名 `digraph { … }` / `strict digraph { … }` 的第一个节点不能被吃掉。
     ///
     /// `digraph` 会置 `skip_next_atom`（用来吃掉图名），而 `{` 分支原来不清它 ——
@@ -3688,6 +3798,25 @@ digraph G {
         assert!(!once.body.contains("A [fillcolor=\"#") || once.body.contains("#123456"));
         let twice = paint(&once.body, FormatId::Dot, "pine", false, PaletteMode::OnlyUncolored).unwrap();
         assert_eq!(twice.body, once.body);
+    }
+
+    /// 审计 CC-6：单行 DOT 文档配色幂等、clear 清得干净。
+    #[test]
+    fn dot_single_line_apply_is_idempotent_and_clears() {
+        let body = "digraph G { a -> b }";
+        let once = paint(body, FormatId::Dot, "pine", false, PaletteMode::All).unwrap();
+        assert_eq!(once.applied, 2);
+        // begin/end 标记必须独占一行（否则下一轮 strip_block 认不出）
+        assert!(once.body.lines().any(|l| l.trim().starts_with("// dgm-palette:begin")), "{}", once.body);
+        let twice = paint(&once.body, FormatId::Dot, "pine", false, PaletteMode::All).unwrap();
+        assert_eq!(twice.body, once.body, "单行 DOT 第二次配色应幂等");
+        assert!(!twice.changed);
+        // 只有一块
+        assert_eq!(once.body.matches("dgm-palette:begin").count(), 1);
+        // clear 清干净
+        let cleared = clear_paint(&once.body, FormatId::Dot);
+        assert!(!cleared.body.contains("dgm-palette:begin"), "clear 后不该残留色块：{}", cleared.body);
+        assert!(cleared.body.contains("a -> b"), "用户正文要保留：{}", cleared.body);
     }
 
     #[test]

@@ -27,16 +27,23 @@ const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 ///
 /// 三处 `resp.text().await` 原来都是"上游给多大读多大"，而调用方随后只取前 300/600
 /// 个字符 —— 被劫持 / 错配的端点回一份大文件就白白吃满内存。
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// `/models` 响应体上限。模型列表 + 各家塞的元数据可以很大，但 8 MiB 之后就不是列表了。
-const MAX_MODELS_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_MODELS_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// 一条流累积正文 + 思考的总量上限（审计 2026-12-07 CC-19）。
+///
+/// 单帧闸（`MAX_SSE_LINE_BYTES`）只挡"一帧不含换行"；上游持续吐**合法小帧**时，
+/// `full` / `reasoning` 照样能在 30 分钟总超时内累积到 GB 级。真实对话（含长思考）
+/// 远小于 8 MiB —— 与模型列表同量级。超限按 `Finish::Length` 收尾（正文被客户端截断）。
+const MAX_STREAM_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 /// 读响应体，**最多 `max` 字节**（审计 2026-11-03 M-6）。
 ///
 /// 返回 `(文本, 是否被截断)`。需要完整解析的调用方（`/models`）在 `true` 时应当
 /// 明确报错，而不是拿半截 JSON 去 `serde_json::from_str`（那会报一个看不出原因的语法错）。
-async fn read_text_capped(
+pub(crate) async fn read_text_capped(
     mut resp: reqwest::Response,
     max: usize,
 ) -> Result<(String, bool), ChatError> {
@@ -58,6 +65,21 @@ async fn read_text_capped(
         }
     }
     Ok((String::from_utf8_lossy(&out).into_owned(), hit_cap))
+}
+
+/// 限量读一份**必须完整解析**的 JSON 响应（审计 2026-12-07 CC-18）。
+///
+/// 与 `list_models` 同一口径：撞上限时**明确报错**，不拿半截 JSON 去 `serde_json::from_str`
+/// （那只会报一个看不出原因的语法错）。原来 `resp.json()` 是"上游给多大读多大"。
+pub(crate) async fn read_json_capped(resp: reqwest::Response, max: usize) -> Result<Value, ChatError> {
+    let (text, capped) = read_text_capped(resp, max).await?;
+    if capped {
+        return Err(ChatError::Protocol(format!(
+            "模型响应超过 {} MiB，已中止（上游响应过大，检查上游地址是否指错了）",
+            max / (1024 * 1024)
+        )));
+    }
+    serde_json::from_str(&text).map_err(|e| ChatError::Protocol(format!("模型响应不是 JSON：{e}")))
 }
 
 /// 空闲多久算死（客户端侧）：`configured` 是用户在 AI 设置里给这个模型填的秒数（None = 自动）。
@@ -525,6 +547,8 @@ where
     let mut usage = Usage::default();
     usage.ledger_id = ledger_id;
     let mut saw_done = false;
+    // 总量闸触发标记（CC-19）：置位后不再读流，收尾按 `Finish::Length`。
+    let mut stream_capped = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -594,6 +618,15 @@ where
                 on_delta(chunk);
             }
             merge_usage(&mut usage, &v, ollama);
+            // 总量闸（审计 2026-12-07 CC-19）：合法小帧持续吐也能把累积正文撑到 GB 级，
+            // 单帧闸挡不住这条路。超限即停读，按"被输出上限切断"收尾而不是 OOM。
+            if full.len() + reasoning.len() > MAX_STREAM_TEXT_BYTES {
+                stream_capped = true;
+                break;
+            }
+        }
+        if stream_capped {
+            break;
         }
         // 循环退出后 `buf` 里只剩"还没收到换行的那一行"（完整行都在上面被 drain 掉了），
         // 所以这里才是判单行上限的正确位置。没有这道闸，一条不含换行的上游流能让
@@ -611,7 +644,11 @@ where
     // 给了 `[DONE]` 但整条流没出现过 `finish_reason`（有的网关省掉它）= 正常收尾。
     // 两者都没有 = `Finish::Missing`：流就这么结束了，**没有说它结束了** —— 界面会提示
     // 用户"可能是半截的"，而不是把这段内容当成完整答案。
-    if usage.finish == Finish::Missing && saw_done {
+    if stream_capped {
+        // 客户端总量闸触发：正文**被客户端截断**，不是正常收尾 —— 按 `Length` 报，
+        // 界面据此提示"上面这段是不完整的"（见 `Finish` 的说明）。
+        usage.finish = Finish::Length;
+    } else if usage.finish == Finish::Missing && saw_done {
         usage.finish = Finish::Stop;
     }
     Ok((full, reasoning, usage))
@@ -764,7 +801,8 @@ pub async fn chat_once(
             .unwrap_or_else(|_| (String::new(), false));
         return Err(ChatError::Http { status: status.as_u16(), body: truncate(&body, 600) });
     }
-    let payload: Value = resp.json().await.map_err(|e| ChatError::Protocol(e.to_string()))?;
+    // 成功响应体同样限量（审计 2026-12-07 CC-18）：原来 `resp.json()` 给多大读多大。
+    let payload = read_json_capped(resp, MAX_MODELS_BODY_BYTES).await?;
 
     let ollama = r.is_ollama();
     let content = if ollama {
@@ -1395,5 +1433,74 @@ mod tests {
             }
             other => panic!("应当是 Http 错误：{other:?}"),
         }
+    }
+
+    // ---------------- 响应体上限补全与流总量闸（审计 2026-12-07 CC-18 / CC-19） ----------------
+
+    /// CC-18：非流式 `chat_once` 的成功响应体也必须限量 —— 原来 `resp.json()`
+    /// 是"上游给多大读多大"，撞上限要明确报错，不能拿半截 JSON 去解析。
+    #[test]
+    fn an_oversized_chat_once_response_is_refused_with_a_clear_message() {
+        let base = body_server(vec![b'x'; 9 * 1024 * 1024], 200);
+        let r = Resolved { base_url: format!("{base}/v1"), ..openai() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt
+            .block_on(chat_once(&reqwest::Client::new(), &r, vec![json!({"role":"user","content":"hi"})]))
+            .unwrap_err();
+        assert!(
+            matches!(&err, ChatError::Protocol(m) if m.contains("模型响应超过")),
+            "应当报响应体上限：{err:?}"
+        );
+    }
+
+    /// CC-19：单帧闸只挡"一帧不含换行"；**合法小帧持续吐**时累积正文照样无界。
+    /// 总量闸触发后必须停读、按 `Finish::Length` 收尾（正文被客户端截断），而不是 OOM。
+    #[test]
+    fn accumulated_stream_text_is_capped_and_finished_as_length() {
+        // 每帧 1 KiB 正文（远小于单帧 1 MiB 闸），共 9 MiB > 8 MiB 总量上限。
+        // 末尾故意给 stop + [DONE]：若闸没生效，收尾会是 Stop —— 断言 Length 正好钉住它。
+        let frame = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+            "x".repeat(1024)
+        );
+        let mut body = String::new();
+        for _ in 0..(9 * 1024) {
+            body.push_str(&frame);
+        }
+        body.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        let base = body_server(body.into_bytes(), 200);
+        let r = Resolved { base_url: format!("{base}/v1"), ..openai() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (text, reasoning, usage) = rt
+            .block_on(stream_chat(&reqwest::Client::new(), &r, vec![], &AtomicBool::new(false), |_| {}))
+            .unwrap();
+        assert_eq!(usage.finish, Finish::Length, "总量闸触发必须按 Length 收尾");
+        assert!(text.len() <= MAX_STREAM_TEXT_BYTES + 1024, "正文应当停在总量闸附近：{}", text.len());
+        assert!(text.len() > 8 * 1024 * 1024 - 2048, "闸不该提前太多触发：{}", text.len());
+        assert!(reasoning.is_empty());
+    }
+
+    /// CC-19：思考（reasoning）累积同样计入总量 —— 一整轮预算全花在思考上的流
+    /// 也能把内存打爆，闸不能只认正文。
+    #[test]
+    fn accumulated_reasoning_counts_toward_the_stream_cap() {
+        let frame = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+            "r".repeat(1024)
+        );
+        let mut body = String::new();
+        for _ in 0..(9 * 1024) {
+            body.push_str(&frame);
+        }
+        body.push_str("data: [DONE]\n\n");
+        let base = body_server(body.into_bytes(), 200);
+        let r = Resolved { base_url: format!("{base}/v1"), ..openai() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (text, reasoning, usage) = rt
+            .block_on(stream_chat(&reqwest::Client::new(), &r, vec![], &AtomicBool::new(false), |_| {}))
+            .unwrap();
+        assert_eq!(usage.finish, Finish::Length);
+        assert!(text.is_empty());
+        assert!(reasoning.len() > 8 * 1024 * 1024 - 2048 && reasoning.len() <= MAX_STREAM_TEXT_BYTES + 1024);
     }
 }

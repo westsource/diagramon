@@ -1158,14 +1158,16 @@ fn d2(body: &str) -> Vec<OutlineGroup> {
             }
             continue;
         }
-        match text.split_once(':') {
+        // 切**第一个引号外的冒号**（审计 2026-12-07 CC-8）：`"a:b": x` 的冒号在引号里，
+        // 裸 split_once 会把它切成节点 `a`，与配色写回的路径对不上。
+        match d2syntax::first_unquoted(&text, ':') {
             // 属性行（`a.shape: …`）不是节点声明
-            Some((key, value)) if !key.contains('.') => {
-                let key = key.trim().trim_matches('"').trim().to_string();
+            Some(pos) if !text[..pos].contains('.') => {
+                let key = d2syntax::strip_one_quote_pair(text[..pos].trim()).trim().to_string();
                 if key.is_empty() || d2syntax::is_keyword(&key) {
                     continue;
                 }
-                let label = value.trim().trim_matches('"').trim();
+                let label = d2syntax::strip_one_quote_pair(text[pos + 1..].trim()).trim();
                 let name = if label.is_empty() { key.clone() } else { label.to_string() };
                 if seen.insert(key) {
                     nodes.push(row(name, "node", line));
@@ -1174,7 +1176,7 @@ fn d2(body: &str) -> Vec<OutlineGroup> {
             Some(_) => {}
             // 裸节点名（`a` 单独一行）
             None => {
-                let id = text.trim_matches('"').trim();
+                let id = d2syntax::strip_one_quote_pair(text.trim()).trim();
                 if !id.is_empty() && !id.contains(char::is_whitespace) && seen.insert(id.to_string()) {
                     nodes.push(row(id, "node", line));
                 }
@@ -1588,6 +1590,41 @@ mod tests {
             assert!(!names.iter().any(|n| n == bad), "正文被列成节点了：{bad} → {names:?}");
         }
         assert!(names.iter().any(|n| n == "y") && names.iter().any(|n| n == "z"), "{names:?}");
+    }
+
+    /// 审计 CC-1：`|code java` 块里的代码不被列成节点。
+    #[test]
+    fn d2_outline_skips_code_java_block() {
+        let src = "x: |code java\n    int a = 1;\n\tfoo();\n|\ny:\n";
+        let g = outline(FormatId::D2, src);
+        let names: Vec<String> = g.iter().flat_map(|grp| grp.rows.iter()).map(|r| r.name.clone()).collect();
+        for bad in ["|code java", "int a = 1;", "foo();", "|"] {
+            assert!(!names.iter().any(|n| n == bad), "代码被列成节点了：{bad} → {names:?}");
+        }
+        assert!(names.iter().any(|n| n == "x") && names.iter().any(|n| n == "y"), "{names:?}");
+    }
+
+    /// 审计 CC-2：|| fence 的 markdown 表格不被列成节点。
+    #[test]
+    fn d2_outline_skips_double_fence_table() {
+        let src = "x: ||md\n| a | b |\n|\n| c | d |\n||\ny:\n";
+        let g = outline(FormatId::D2, src);
+        let names: Vec<String> = g.iter().flat_map(|grp| grp.rows.iter()).map(|r| r.name.clone()).collect();
+        for bad in ["| a | b |", "| c | d |", "|", "||"] {
+            assert!(!names.iter().any(|n| n == bad), "表格被列成节点了：{bad} → {names:?}");
+        }
+        assert!(names.iter().any(|n| n == "x") && names.iter().any(|n| n == "y"), "{names:?}");
+    }
+
+    /// 审计 CC-8：引号 id 内的冒号 / 箭头不被切开，大纲与配色写回路径一致。
+    #[test]
+    fn d2_outline_keeps_quoted_ids_whole() {
+        let src = "\"a:b\":\n\"a->b\":\nq -> \"a:b\"\n";
+        let g = outline(FormatId::D2, src);
+        let names: Vec<String> = g.iter().flat_map(|grp| grp.rows.iter()).map(|r| r.name.clone()).collect();
+        assert!(names.iter().any(|n| n == "a:b"), "冒号 id 要整个列出：{names:?}");
+        assert!(names.iter().any(|n| n == "a->b"), "箭头 id 要整个列出：{names:?}");
+        assert!(!names.iter().any(|n| n == "a"), "不能切出假节点 a：{names:?}");
     }
 
     #[test]

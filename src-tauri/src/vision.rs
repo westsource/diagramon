@@ -136,7 +136,7 @@ pub fn monitors_list() -> R<Vec<MonitorInfo>> {
 /// 同时主窗口也失去响应（invoke 永不结算，只能杀进程）。`async` 之后 Tauri 把它扔到
 /// 工作线程，主线程空出来处理建窗消息，两个问题一起消失。
 #[tauri::command]
-pub async fn vision_capture_start(app: AppHandle, state: State<'_, Arc<AppState>>) -> R<()> {
+pub async fn vision_capture_start(app: AppHandle, state: State<'_, Arc<AppState>>) -> R<bool> {
     // 鼠标在哪块屏上，就截哪块 —— 比起"默认主屏"，这更符合"我看着哪块就框哪块"
     let (mx, my) = cursor_pos();
     let all = enumerate()?;
@@ -157,7 +157,9 @@ pub async fn vision_capture_start(app: AppHandle, state: State<'_, Arc<AppState>
         state.vision.lock().clear();
         return Err(e);
     }
-    Ok(())
+    // async 命令不许返回 ()（commands.rs 头注释的真机红线）：Ok(()) 的响应会被
+    // WebView2/wry 静默丢弃，前端 await 永不结算。返回 bool 与 cloud_logout 同口径。
+    Ok(true)
 }
 
 fn open_overlay(app: &AppHandle, info: &MonitorInfo) -> R<()> {

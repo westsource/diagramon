@@ -570,6 +570,22 @@ mod tests {
         assert!(has_error(&bad, "花括号没有闭合"), "{bad:?}");
     }
 
+    /// 审计 CC-1：`|code java` 块里的花括号是正文，不报「花括号没有闭合」。
+    #[test]
+    fn d2_code_java_block_braces_are_content() {
+        let src = "x: |code java\n    if (a) { b(); }\n\tfoo();\n|\ny: 2\n";
+        let v = issues(FormatId::D2, src);
+        assert!(v.is_empty(), "合法代码块不能报错：{v:?}");
+    }
+
+    /// 审计 CC-2：|| fence 的 markdown 表格（孤立 | 行）不产生假报警。
+    #[test]
+    fn d2_double_fence_table_is_clean() {
+        let src = "x: ||md\n| a | b |\n|\n| c | d |\n||\ny: 2\n";
+        let v = issues(FormatId::D2, src);
+        assert!(v.is_empty(), "合法表格块不能报错：{v:?}");
+    }
+
     /// 两个**必须不报**的形态：引号里的颜色值不是注释；标签里的圆括号是自由文本。
     /// （假报警会把问题面板变成噪音 —— 与 mermaid 尖括号那条测试同一个理由。）
     #[test]

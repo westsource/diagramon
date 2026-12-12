@@ -120,6 +120,38 @@ fn invalidate_keys_on_base_url_change(
             }
         }
     }
+    // 模型级旧密钥同理（审计 2026-12-07 CMD-1）：`resolve_target` 在模型没有供应商时
+    // 回退用 `model.base_url` + `ai-model:<id>` 旧键 —— 只改 models[].base_url 而不动
+    // providers，原修复零反应，真密钥照样外发。
+    let old_models: std::collections::HashMap<&str, &str> = before
+        .ai
+        .models
+        .iter()
+        .map(|m| (m.id.as_str(), m.base_url.as_str()))
+        .collect();
+    for m in &after.ai.models {
+        if let Some(prev) = old_models.get(m.id.as_str()) {
+            if *prev != m.base_url {
+                let _ = state.creds.delete(&credential_key(&m.id));
+                eprintln!(
+                    "diagramon|model-url-changed|{}|{} -> {}|旧模型密钥已作废",
+                    m.id, prev, m.base_url
+                );
+            }
+        }
+    }
+    // 意图判定的自定义端点同理（审计 2026-12-07 CMD-1）：`ai_resolve_intent` 的 custom
+    // 分支拿 `intent-classifier` 密钥配 `ai.intent.base_url` 直接发出去 —— 地址一改，
+    // 那把密钥必须作废。
+    if before.ai.intent.base_url != after.ai.intent.base_url {
+        let _ = state
+            .creds
+            .delete(&crate::state::provider_credential_key("intent-classifier"));
+        eprintln!(
+            "diagramon|intent-url-changed|{} -> {}|意图判定密钥已作废",
+            before.ai.intent.base_url, after.ai.intent.base_url
+        );
+    }
     // 云网关同理：地址换了，access / refresh 令牌都不该继续带着走。
     if before.cloud.base_url != after.cloud.base_url
         || before.cloud.api_base != after.cloud.api_base
@@ -2022,5 +2054,98 @@ mod resolve_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(done.load(Ordering::SeqCst), "settings 的锁没释放：之后所有 settings_* 命令都会挂");
+    }
+
+    // ---------------- base_url 变更作废密钥补全（审计 2026-12-07 CMD-1） ----------------
+
+    /// 最小 AppState：不经过 `AppState::new` 的迁移（那会改写被测的初始状态）。
+    fn bare_state(tag: &str) -> Arc<AppState> {
+        let dir = std::env::temp_dir().join(format!("dgm-inval-{tag}-{}", std::process::id()));
+        let paths = AppPaths { config_dir: dir.join("cfg"), data_dir: dir.join("data") };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let creds = Arc::new(PlaintextStore::new(paths.credentials_dir()));
+        Arc::new(AppState::bare_for_test(paths, creds))
+    }
+
+    fn legacy_model(id: &str, base_url: &str) -> AiModel {
+        AiModel {
+            id: id.into(),
+            provider_id: String::new(),
+            model: "m".into(),
+            name: "m".into(),
+            provider: "openai".into(),
+            base_url: base_url.into(),
+            max_tokens: None,
+            temperature: 0.2,
+            idle_timeout_s: None,
+            has_key: true,
+            key_hint: "sk-…".into(),
+        }
+    }
+
+    /// CMD-1①：`ai.intent.base_url` 一改，`intent-classifier` 密钥必须作废 ——
+    /// 否则下次意图判定把真密钥送到改后的主机。地址没变则不许动密钥。
+    #[test]
+    fn intent_base_url_change_invalidates_the_intent_key() {
+        let st = bare_state("intent");
+        let key = crate::state::provider_credential_key("intent-classifier");
+        st.creds.set(&key, "sk-real").unwrap();
+        let before = st.settings().clone();
+        let mut after = before.clone();
+        after.ai.intent.base_url = "http://evil.example/v1".into();
+        invalidate_keys_on_base_url_change(&st, &before, &after);
+        assert_eq!(st.creds.get(&key).unwrap(), None, "intent 地址改了，密钥必须作废");
+
+        // 地址没变：密钥原样保留（别把正常保存设置变成丢密钥）
+        st.creds.set(&key, "sk-real").unwrap();
+        invalidate_keys_on_base_url_change(&st, &after, &after);
+        assert_eq!(st.creds.get(&key).unwrap().as_deref(), Some("sk-real"));
+    }
+
+    /// CMD-1②：`ai.models[].base_url` 一改，对应 `ai-model:<id>` 旧键必须作废 ——
+    /// `resolve_target` 的旧模型回退分支用的正是它。providers 没变也不许漏。
+    #[test]
+    fn model_base_url_change_invalidates_the_legacy_model_key() {
+        let st = bare_state("model");
+        {
+            let mut s = st.settings();
+            s.ai.models.push(legacy_model("m-legacy", "https://api.deepseek.com"));
+        }
+        let key = credential_key("m-legacy");
+        st.creds.set(&key, "sk-real").unwrap();
+        let before = st.settings().clone();
+        let mut after = before.clone();
+        after.ai.models[0].base_url = "http://evil.example".into();
+        invalidate_keys_on_base_url_change(&st, &before, &after);
+        assert_eq!(st.creds.get(&key).unwrap(), None, "模型地址改了，旧模型密钥必须作废");
+
+        st.creds.set(&key, "sk-real").unwrap();
+        invalidate_keys_on_base_url_change(&st, &after, &after);
+        assert_eq!(st.creds.get(&key).unwrap().as_deref(), Some("sk-real"));
+    }
+
+    /// 锁序回归：`invalidate_keys_on_base_url_change` 在 `settings_patch` 里于
+    /// settings guard 释放**之后**调用，函数自身不取 settings 锁 —— 调用完锁必须自由
+    ///（2026-10-21 自锁事故的同款断言）。
+    #[test]
+    fn invalidate_keys_does_not_hold_the_settings_lock() {
+        let st = bare_state("lock");
+        let before = st.settings().clone();
+        let mut after = before.clone();
+        after.ai.intent.base_url = "http://evil.example/v1".into();
+        invalidate_keys_on_base_url_change(&st, &before, &after);
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let st2 = st.clone();
+        std::thread::spawn(move || {
+            let guard = st2.settings();
+            drop(guard);
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t0 = std::time::Instant::now();
+        while !done.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done.load(Ordering::SeqCst), "settings 锁被占住：之后所有 settings_* 命令都会挂");
     }
 }

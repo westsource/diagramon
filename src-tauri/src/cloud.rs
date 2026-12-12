@@ -49,17 +49,33 @@ const ACCESS_KEY_HEADER: &str = "Authorization";
 
 /// 把 doc_id 编码成安全的 URL 路径段（审计 F-8）。id 正常是 uuid，但它是
 /// 从响应体/前端来的字符串——防御性编码，`/` `?` `#` `%` 等进不了路径语义。
+///
+/// `.` 也编码（审计 2026-12-07 CMD-7）。**但只编码不够**：reqwest 底层的 url crate
+/// 按 WHATWG 规则先把 `%2E` 解码回 `.` 再做点段消除 —— 实测 `%2E%2E` 与 `..` 一样
+/// 被消除到上级路径。所以纯点段必须在编码后**显式拒绝**（见 `checked_path_seg`），
+/// 否则携 Bearer 的 PUT/DELETE 仍会落到 `{api_base}/`。
 fn enc_path_seg(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'~' => {
                 out.push(b as char)
             }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
     out
+}
+
+/// 编码 + 拒纯点段（审计 2026-12-07 CMD-7）。`.`/`..` 不是合法文档/分享 id，
+/// 而 url crate 会把它们（含 `%2E` 编码形态）消除掉、把请求打到别的路径 ——
+/// 这里 fail-closed，宁可报错也不发一个落点不受控的带鉴权请求。
+fn checked_path_seg(s: &str) -> R<String> {
+    let t = s.trim();
+    if t == "." || t == ".." {
+        return Err("文档/分享 id 不合法".into());
+    }
+    Ok(enc_path_seg(t))
 }
 
 /// 会话**确实**续不下去了（refresh token 被服务端拒绝/不存在）时的统一文案。
@@ -510,7 +526,7 @@ pub async fn cloud_doc_save(
         "path": path.trim(),
     });
     let base = resolve_api_base(state.inner()).await?;
-    let mut url = format!("{base}/documents/{}", enc_path_seg(&doc_id));
+    let mut url = format!("{base}/documents/{}", checked_path_seg(&doc_id)?);
     if force.unwrap_or(false) {
         url.push_str("?force=true"); // 409 冲突时用户明确选择"覆盖"
     }
@@ -550,7 +566,7 @@ pub async fn cloud_doc_open(state: State<'_, Arc<AppState>>, id: String) -> R<Cl
     let v = call_json(
         state.inner(),
         reqwest::Method::GET,
-        &format!("/documents/{}", enc_path_seg(id.trim())),
+        &format!("/documents/{}", checked_path_seg(&id)?),
         None,
         true,
     )
@@ -573,7 +589,7 @@ pub async fn cloud_doc_delete(state: State<'_, Arc<AppState>>, id: String) -> R<
     call_json(
         state.inner(),
         reqwest::Method::DELETE,
-        &format!("/documents/{}", enc_path_seg(id.trim())),
+        &format!("/documents/{}", checked_path_seg(&id)?),
         None,
         true,
     )
@@ -661,16 +677,18 @@ pub async fn share_list(state: State<'_, Arc<AppState>>) -> R<ShareList> {
 }
 
 #[tauri::command]
-pub async fn share_revoke(state: State<'_, Arc<AppState>>, id: String) -> R<()> {
+pub async fn share_revoke(state: State<'_, Arc<AppState>>, id: String) -> R<bool> {
     call_json(
         state.inner(),
         reqwest::Method::DELETE,
-        &format!("/shares/{}", enc_path_seg(id.trim())),
+        &format!("/shares/{}", checked_path_seg(&id)?),
         None,
         true,
     )
     .await?;
-    Ok(())
+    // async 命令不许返回单元类型（文件头红线，审计 2026-12-07 CMD-2）：
+    // `Ok(())` 的响应会被 WebView2/wry 静默丢弃，前端 await 永不结算。
+    Ok(true)
 }
 
 /* --------------------------------------------------------------- 云网关 AI */
@@ -722,4 +740,50 @@ pub async fn gateway_resolved(state: &AppState, alias: &str) -> R<ai::Resolved> 
         session_id: None,
         extra_headers: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod enc_tests {
+    use super::{checked_path_seg, enc_path_seg};
+
+    /// 审计 2026-12-07 CMD-7：`.` 不再进白名单，全部百分号编码。
+    #[test]
+    fn dots_are_percent_encoded() {
+        assert_eq!(enc_path_seg(".."), "%2E%2E");
+        assert_eq!(enc_path_seg("."), "%2E");
+        assert_eq!(enc_path_seg("a..b"), "a%2E%2Eb");
+        for seg in ["..", ".", "...", "a/../../b"] {
+            let enc = enc_path_seg(seg);
+            assert!(!enc.contains('.'), "点必须全部编码：{seg} -> {enc}");
+        }
+    }
+
+    /// CMD-7 关键：**只编码不够**。reqwest 底层 url crate 按 WHATWG 先解码 `%2E`
+    /// 再做点段消除 —— `%2E%2E` 与 `..` 一样被消除到上级。纯点段必须显式拒绝。
+    #[test]
+    fn pure_dot_segments_are_rejected_not_just_encoded() {
+        // 实证 url crate 的点段消除（编码形态也逃不掉）：这正是必须拒的原因。
+        let encoded = reqwest::Url::parse(&format!(
+            "https://x.example/v1/documents/{}",
+            enc_path_seg("..")
+        ))
+        .unwrap();
+        assert_eq!(encoded.path(), "/v1/", "url crate 确实会消除 %2E%2E（所以只编码不够）");
+
+        // 守卫：纯点段 fail-closed，不发落点不受控的带鉴权请求。
+        assert!(checked_path_seg("..").is_err());
+        assert!(checked_path_seg(".").is_err());
+        assert!(checked_path_seg("  ..  ").is_err(), "trim 后仍是纯点段也要拒");
+        // 正常 id 放行。
+        assert_eq!(checked_path_seg("550e8400-e29b").unwrap(), "550e8400-e29b");
+        assert_eq!(checked_path_seg("a..b").unwrap(), "a%2E%2Eb", "非纯点段只编码不拒");
+    }
+
+    /// 正常 id（uuid / 常见字符）不受影响；其余保留字符照旧编码（F-8 口径不变）。
+    #[test]
+    fn normal_ids_and_reserved_chars_keep_their_encoding() {
+        assert_eq!(enc_path_seg("550e8400-e29b-41d4_a716~x"), "550e8400-e29b-41d4_a716~x");
+        assert_eq!(enc_path_seg("a/b?c#d%e"), "a%2Fb%3Fc%23d%25e");
+        assert_eq!(enc_path_seg("中文"), "%E4%B8%AD%E6%96%87");
+    }
 }

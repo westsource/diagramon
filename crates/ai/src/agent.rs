@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{json, Value};
 
 use crate::provider::{
-    apply_identity, build_body_with_tools, text_of, truncate, with_max_tokens_ceiling, ChatError,
-    Resolved,
+    apply_identity, build_body_with_tools, read_json_capped, read_text_capped, text_of, truncate,
+    with_max_tokens_ceiling, ChatError, Resolved, MAX_ERROR_BODY_BYTES, MAX_MODELS_BODY_BYTES,
 };
 
 /// 发一次非流式请求。抽出来只为让"超限自愈"能原样再发一次同一个形状。
@@ -44,7 +44,12 @@ async fn post(
 /// 截断长度够用：超限报文是 `… valid range of max_tokens is [1, 393216]`，约 250 字符。
 async fn http_error(resp: reqwest::Response) -> ChatError {
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    // 错误体限量读（审计 2026-12-07 CC-18）：原来 `resp.text()` 给多大读多大，
+    // 而下面只取前 600 字符 —— 与 `provider::chat_once` 同一口径（64 KiB）。
+    let text = read_text_capped(resp, MAX_ERROR_BODY_BYTES)
+        .await
+        .map(|(t, _)| t)
+        .unwrap_or_default();
     ChatError::Http { status, body: truncate(&text, 600) }
 }
 
@@ -270,7 +275,8 @@ impl Completer for HttpCompleter<'_> {
                     return Err(http_error(resp).await);
                 }
             }
-            let payload: Value = resp.json().await.map_err(|e| ChatError::Protocol(e.to_string()))?;
+            // 成功响应体限量（审计 2026-12-07 CC-18）：原来 `resp.json()` 给多大读多大。
+            let payload = read_json_capped(resp, MAX_MODELS_BODY_BYTES).await?;
 
             let message = if r.is_ollama() {
                 payload.get("message").cloned()
@@ -693,5 +699,87 @@ mod tests {
         assert_eq!(out.tool_calls(), 1);
         let tool_msg = out.messages.iter().find(|m| m["role"] == "tool").unwrap();
         assert_eq!(tool_msg["content"], "ok");
+    }
+
+    // ---------------- 响应体上限补全（审计 2026-12-07 CC-18） ----------------
+
+    /// 自有响应体的极小 HTTP/1.1 服务端（与 provider 测试里的 `body_server` 同形，
+    /// 收 `Vec<u8>` 以免为凑 `'static` 去 `Box::leak` 几 MB）。
+    fn body_server(body: Vec<u8>, status: u16) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let _ = std::io::Read::read(&mut s, &mut buf); // 读完请求头就走
+                let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body);
+                let _ = s.flush();
+                drop(s);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn completer_resolved(base: &str) -> Resolved {
+        Resolved {
+            provider: "openai".into(),
+            base_url: format!("{base}/v1"),
+            model: "m".into(),
+            api_key: Some("sk-x".into()),
+            max_tokens: None,
+            temperature: Some(0.2),
+            idle_timeout: std::time::Duration::from_secs(90),
+            session_header: false,
+            session_id: None,
+            extra_headers: Vec::new(),
+        }
+    }
+
+    /// CC-18：工具循环每一步的非 2xx 都走 `http_error` —— 错误体原来无上限，
+    /// 现在只读前 64 KiB，且报文开头仍如实带出（截 600 字符口径不变）。
+    #[test]
+    fn http_error_reads_a_capped_body_and_keeps_the_message_prefix() {
+        let mut body = String::from("{\"error\":\"前缀要紧\"");
+        body.push_str(&"y".repeat(200 * 1024));
+        body.push_str("\"}");
+        let base = body_server(body.into_bytes(), 500);
+        let client = reqwest::Client::new();
+        let r = completer_resolved(&base);
+        let completer = HttpCompleter { client: &client, resolved: &r };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt.block_on(completer.complete(vec![user("hi")], vec![])).unwrap_err();
+        match &err {
+            ChatError::Http { status, body } => {
+                assert_eq!(*status, 500);
+                assert!(body.contains("前缀要紧"), "服务端报文丢了：{body}");
+                assert!(body.chars().count() <= 620, "错误体没有截断：{} 字符", body.chars().count());
+            }
+            other => panic!("应当是 Http 错误：{other:?}"),
+        }
+    }
+
+    /// CC-18：工具循环的成功响应体原来 `resp.json()` 给多大读多大 ——
+    /// 撞 8 MiB 上限必须明确报错，而不是拿半截 JSON 去解析。
+    #[test]
+    fn an_oversized_completer_response_is_refused_with_a_clear_message() {
+        let base = body_server(vec![b'x'; 9 * 1024 * 1024], 200);
+        let client = reqwest::Client::new();
+        let r = completer_resolved(&base);
+        let completer = HttpCompleter { client: &client, resolved: &r };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt.block_on(completer.complete(vec![user("hi")], vec![])).unwrap_err();
+        assert!(
+            matches!(&err, ChatError::Protocol(m) if m.contains("模型响应超过")),
+            "应当报响应体上限：{err:?}"
+        );
     }
 }

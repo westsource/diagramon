@@ -20,10 +20,37 @@ pub fn current_scope(format: FormatId, body: &str, line: u32) -> String {
     let mut stack: Vec<String> = Vec::new();
     // D2 的保留字块（`classes: { … }`）不是作用域，跳过去
     let mut skipped: i32 = 0;
+    // D2 块字符串（`x: |md … |`）里的正文不是结构：`end` / `}` 不能弹掉真实容器
+    // （审计 2026-12-07 CC-40）。与 palette / formatter / lint / outline 共用同一状态机。
+    let mut blocks = crate::d2syntax::BlockStrings::new();
 
     for (idx, raw) in body.lines().take(upto).enumerate() {
         // 光标所在行上的 end 不弹栈（见上）
         let on_caret_line = idx + 1 == upto;
+        if format == FormatId::D2 {
+            match blocks.step(raw) {
+                // 内容行整行跳过；开块行只留声明部分（`x: |md` → `x:`）
+                crate::d2syntax::BlockLine::Content => continue,
+                crate::d2syntax::BlockLine::Open => {
+                    let text = crate::d2syntax::block_string_decl(raw).trim().to_string();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let net = text.matches('{').count() as i32 - text.matches('}').count() as i32;
+                    if skipped > 0 {
+                        skipped += net;
+                    } else if let Some(name) = crate::d2syntax::container_name(&text) {
+                        if crate::d2syntax::is_keyword(&name) {
+                            skipped += net;
+                        } else {
+                            stack.push(name);
+                        }
+                    }
+                    continue;
+                }
+                crate::d2syntax::BlockLine::Structure => {}
+            }
+        }
         let text = raw.trim();
         if text.is_empty() || text.starts_with("//") || text.starts_with('#') || text.starts_with("%%") {
             continue;
@@ -136,6 +163,27 @@ mod tests {
         assert_eq!(current_scope(FormatId::D2, src, 2), "集成层", "容器自己那一行就算在内");
         assert_eq!(current_scope(FormatId::D2, src, 5), "", "classes 不是作用域");
         assert_eq!(current_scope(FormatId::D2, src, 8), "", "整个块结束后应出作用域");
+    }
+
+    /// 审计 CC-40：块字符串正文里的 `end` / `}` 不能弹掉真实容器。
+    #[test]
+    fn d2_scope_ignores_block_string_content() {
+        // outer 容器里有个块字符串，正文含 end 与 }，收尾 | 之后仍在 outer 内
+        let src = "outer: {\nx: |md\nend\n}\n|\ny: 2\n}\nz: 3\n";
+        assert_eq!(current_scope(FormatId::D2, src, 3), "outer", "块内容行仍在容器内");
+        assert_eq!(current_scope(FormatId::D2, src, 4), "outer", "正文里的 }} 不弹栈");
+        assert_eq!(current_scope(FormatId::D2, src, 5), "outer", "收尾 | 行仍在容器内");
+        assert_eq!(current_scope(FormatId::D2, src, 6), "outer", "块结束后 y 仍在 outer 内");
+        assert_eq!(current_scope(FormatId::D2, src, 8), "", "容器收尾 }} 之后出作用域");
+    }
+
+    /// 审计 CC-1 / CC-40：`|code java` 块里的花括号不影响作用域。
+    #[test]
+    fn d2_scope_ignores_code_java_braces() {
+        let src = "outer: {\nx: |code java\n    if (a) { b(); }\n|\ny: 2\n}\nz: 3\n";
+        assert_eq!(current_scope(FormatId::D2, src, 3), "outer");
+        assert_eq!(current_scope(FormatId::D2, src, 5), "outer");
+        assert_eq!(current_scope(FormatId::D2, src, 7), "", "容器结束后出作用域");
     }
 
     #[test]

@@ -327,35 +327,36 @@ fn d2(body: &str) -> String {
     let raw: Vec<&str> = src.split('\n').collect();
     let mut lines = Vec::new();
     let mut depth: usize = 0;
-    let mut in_block = false;
+    // 块字符串状态机与 palette / lint / outline / scope 共用一份（审计 2026-12-07 CC-23）：
+    // 原来这里私藏一份 opens_block_string / last_unquoted 副本，|code java 的缺陷两处各漂。
+    let mut blocks = crate::d2syntax::BlockStrings::new();
     let mut in_string = false;
     for line in raw {
-        if in_block {
-            // `|md` 块里的空白（尤其缩进）是内容
-            lines.push(Line::raw(line));
-            if line.trim() == "|" {
-                in_block = false;
-            }
-            continue;
-        }
         if in_string {
             lines.push(Line::raw(line));
             scan_quotes(line, &mut in_string);
             continue;
         }
+        match blocks.step(line) {
+            crate::d2syntax::BlockLine::Content => {
+                // 块里的空白（尤其缩进）是内容，逐字节保留，不重缩进
+                lines.push(Line::raw(line));
+                continue;
+            }
+            crate::d2syntax::BlockLine::Open => {
+                // 开块行是结构（`x: |md` 声明了节点 x），按层级重缩进
+                let text = line.trim();
+                lines.push(Line::text(&format!(
+                    "{}{}",
+                    " ".repeat(depth.min(MAX_INDENT_LEVEL) * D2_INDENT),
+                    text
+                )));
+                continue;
+            }
+            crate::d2syntax::BlockLine::Structure => {}
+        }
         let structure = crate::d2syntax::strip_comment(line);
         let head = structure.trim();
-        if opens_block_string(head) {
-            let text = line.trim();
-            lines.push(Line::text(&format!(
-                "{}{}",
-                " ".repeat(depth.min(MAX_INDENT_LEVEL) * D2_INDENT),
-                text
-            )));
-            scan_quotes(&structure, &mut in_string);
-            in_block = true;
-            continue;
-        }
         let (lead_close, net) = brace_delta(head);
         let line_depth = depth.saturating_sub(lead_close);
         depth = (depth as isize + net).max(0) as usize;
@@ -372,42 +373,6 @@ fn d2(body: &str) -> String {
         scan_quotes(&structure, &mut in_string);
     }
     finish(lines)
-}
-
-/// 这一行是不是在开一个块字符串：`x: |md` / `x: |`（`|` 必须在值的位置）。
-fn opens_block_string(head: &str) -> bool {
-    let Some(pos) = last_unquoted(head, '|') else {
-        return false;
-    };
-    let tail = &head[pos + 1..];
-    if !tail.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return false;
-    }
-    head[..pos].trim_end().ends_with(':')
-}
-
-fn last_unquoted(s: &str, target: char) -> Option<usize> {
-    let mut found = None;
-    let mut in_quote = false;
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if in_quote {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_quote = false;
-            }
-            continue;
-        }
-        if c == '"' {
-            in_quote = true;
-        } else if c == target {
-            found = Some(i);
-        }
-    }
-    found
 }
 
 /* ------------------------------------------------------------------ Graphviz DOT */
@@ -1010,6 +975,30 @@ mod tests {
         let src = "x: |md\n# 标题\n\n正文\n|\n";
         assert_eq!(fmt(FormatId::D2, src), src);
         assert_eq!(format_body(FormatId::D2, src).changed, false);
+    }
+
+    /// 审计 CC-1 / CC-23：`|code java` 块里的缩进代码逐字节保留，不重缩进。
+    #[test]
+    fn d2_code_java_block_is_byte_exact() {
+        let src = "x: |code java\n    int a = 1;\n\tfoo();\n|\ny: 2\n";
+        assert_eq!(fmt(FormatId::D2, src), src);
+        assert_eq!(format_body(FormatId::D2, src).changed, false);
+    }
+
+    /// 审计 CC-2：|| fence 的 markdown 表格（含孤立 | 行）逐字节保留。
+    #[test]
+    fn d2_double_fence_table_is_byte_exact() {
+        let src = "x: ||md\n| a | b |\n|\n| c | d |\n||\ny: 2\n";
+        assert_eq!(fmt(FormatId::D2, src), src);
+        assert_eq!(format_body(FormatId::D2, src).changed, false);
+    }
+
+    /// 审计 CC-2：容器内的块字符串，开块行按层级重缩进，块内容原样。
+    #[test]
+    fn d2_block_inside_container_keeps_content_indent() {
+        let src = "g: {\nx: |md\n    code here\n|\n}\n";
+        let want = "g: {\n  x: |md\n    code here\n|\n}\n";
+        assert_eq!(fmt(FormatId::D2, src), want);
     }
 
     #[test]

@@ -118,13 +118,23 @@ pub(crate) fn migrate_ai_providers(s: &mut Settings, creds: &dyn CredentialStore
         changed = true;
     }
     for p in &s.ai.providers {
-        if matches!(creds.get(&provider_credential_key(&p.id)), Ok(Some(_))) {
-            continue;
+        let has_provider_key = matches!(creds.get(&provider_credential_key(&p.id)), Ok(Some(_)));
+        if !has_provider_key {
+            for m in s.ai.models.iter().filter(|m| m.provider_id == p.id) {
+                if let Ok(Some(secret)) = creds.get(&credential_key(&m.id)) {
+                    if creds.set(&provider_credential_key(&p.id), &secret).is_ok() {
+                        break;
+                    }
+                }
+            }
         }
-        for m in s.ai.models.iter().filter(|m| m.provider_id == p.id) {
-            if let Ok(Some(secret)) = creds.get(&credential_key(&m.id)) {
-                let _ = creds.set(&provider_credential_key(&p.id), &secret);
-                break;
+        // 供应商键已就位后，其下所有模型的旧 `ai-model:` 键都是冗余副本 —— 一律删
+        // （审计 2026-12-07 CMD-1）：留着任何一把，"把该模型 provider_id 清空 +
+        // base_url 改到攻击者主机"的 settings_patch 就能经 resolve_target 的旧模型
+        // 回退分支把真密钥外发。只删"复制源那把"堵不住兄弟模型的残留键。
+        if matches!(creds.get(&provider_credential_key(&p.id)), Ok(Some(_))) {
+            for m in s.ai.models.iter().filter(|m| m.provider_id == p.id) {
+                let _ = creds.delete(&credential_key(&m.id));
             }
         }
     }
@@ -193,6 +203,28 @@ impl AppState {
             autosave: Mutex::new(HashMap::new()),
             recovery_dir,
             render_opts: Mutex::new(render_opts),
+            vision: crate::vision::Frames::new(),
+            pending_opens: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 测试用最小构造：不读盘、不跑迁移（`new` 会改写被测的初始状态）。
+    /// `http_idle` 是私有字段，commands 的回归测试只能经这里构造。
+    #[cfg(test)]
+    pub(crate) fn bare_for_test(paths: AppPaths, creds: Arc<dyn CredentialStore>) -> Self {
+        Self {
+            session: Mutex::new(Session::default()),
+            settings: Mutex::new(Settings::default()),
+            paths,
+            creds,
+            http: reqwest::Client::new(),
+            http_idle: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
+            search_cancels: Mutex::new(HashMap::new()),
+            workspace: Mutex::new(WorkspaceState::default()),
+            autosave: Mutex::new(HashMap::new()),
+            recovery_dir: PathBuf::new(),
+            render_opts: Mutex::new(app_core::render_opts::Store::default()),
             vision: crate::vision::Frames::new(),
             pending_opens: Mutex::new(Vec::new()),
         }
@@ -471,4 +503,101 @@ pub const CLOUD_REFRESH_KEY: &str = "cloud:refresh-token";
 /// 中毒的锁也要能用：设置/会话是纯数据，没有"写一半"的中间态。
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use super::*;
+    use platform::PlaintextStore;
+
+    /// 审计 2026-12-07 CMD-1：迁移把模型密钥复制到供应商键下之后，**旧 `ai-model:` 键
+    /// 必须删掉** —— 留着它，"清空 provider_id + base_url 改到攻击者主机"的 settings_patch
+    /// 就能经 `resolve_target` 的旧模型回退分支把真密钥外发。
+    #[test]
+    fn migration_deletes_the_legacy_model_key_after_copying() {
+        let dir = std::env::temp_dir().join(format!("dgm-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = PlaintextStore::new(dir.clone());
+        let mut s = Settings::default();
+        s.ai.models.push(app_ipc::AiModel {
+            id: "m-old".into(),
+            provider_id: String::new(),
+            model: "deepseek-chat".into(),
+            name: "deepseek-chat".into(),
+            provider: "openai".into(),
+            base_url: "https://api.deepseek.com".into(),
+            max_tokens: None,
+            temperature: 0.2,
+            idle_timeout_s: None,
+            has_key: true,
+            key_hint: "sk-…".into(),
+        });
+        creds.set(&credential_key("m-old"), "sk-real").unwrap();
+
+        assert!(migrate_ai_providers(&mut s, &creds));
+        let pid = &s.ai.models[0].provider_id;
+        assert!(!pid.is_empty(), "迁移必须给模型挂上供应商");
+        assert_eq!(
+            creds.get(&provider_credential_key(pid)).unwrap().as_deref(),
+            Some("sk-real"),
+            "密钥必须已复制到供应商键下"
+        );
+        assert_eq!(creds.get(&credential_key("m-old")).unwrap(), None, "旧模型键必须已删除");
+
+        // 幂等：再跑一次不重建供应商、不报错
+        let providers_before = s.ai.providers.len();
+        migrate_ai_providers(&mut s, &creds);
+        assert_eq!(s.ai.providers.len(), providers_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CMD-1 补全：供应商键**已存在**时，其下兄弟模型残留的旧 `ai-model:` 键也必须删 ——
+    /// 只删"复制源那把"堵不住"清空另一个模型的 provider_id + 改它的 base_url"这条路。
+    #[test]
+    fn migration_deletes_sibling_legacy_keys_when_provider_key_exists() {
+        let dir = std::env::temp_dir().join(format!("dgm-migrate-sib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = PlaintextStore::new(dir.clone());
+        let mut s = Settings::default();
+        s.ai.providers.push(app_ipc::AiProvider {
+            id: "p1".into(),
+            name: "DeepSeek".into(),
+            provider: "openai".into(),
+            base_url: "https://api.deepseek.com".into(),
+            max_tokens: None,
+            temperature: 0.2,
+            idle_timeout_s: None,
+            session_header: false,
+            has_key: true,
+            key_hint: String::new(),
+        });
+        // 两个模型都已挂到供应商下；供应商键已就位，但两把旧键还残留。
+        for id in ["m-a", "m-b"] {
+            s.ai.models.push(app_ipc::AiModel {
+                id: id.into(),
+                provider_id: "p1".into(),
+                model: "deepseek-chat".into(),
+                name: "deepseek-chat".into(),
+                provider: "openai".into(),
+                base_url: "https://api.deepseek.com".into(),
+                max_tokens: None,
+                temperature: 0.2,
+                idle_timeout_s: None,
+                has_key: true,
+                key_hint: String::new(),
+            });
+            creds.set(&credential_key(id), "sk-leftover").unwrap();
+        }
+        creds.set(&provider_credential_key("p1"), "sk-real").unwrap();
+
+        migrate_ai_providers(&mut s, &creds);
+        assert_eq!(
+            creds.get(&provider_credential_key("p1")).unwrap().as_deref(),
+            Some("sk-real"),
+            "已有供应商密钥不许被覆盖"
+        );
+        assert_eq!(creds.get(&credential_key("m-a")).unwrap(), None, "兄弟旧键 m-a 必须删");
+        assert_eq!(creds.get(&credential_key("m-b")).unwrap(), None, "兄弟旧键 m-b 必须删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
