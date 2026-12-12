@@ -165,7 +165,8 @@ pub fn prompt_rules(format: FormatId) -> Option<&'static str> {
         FormatId::D2 => Some(
             "配色由应用按色系落地，你**只标角色、绝不写色值**（不要写 style.fill / stroke）：\n             用类名标注：`A.class: lvl-entry`（可写多行，分别给不同节点）。\n             角色取值：main / entry / decide / data / ext / risk / note（其余节点不写即默认 main）。",
         ),
-        FormatId::Drawio | FormatId::Excalidraw => None,
+        // PlantUML 第一版不做角色配色（skinparam 是全局样式，不是逐节点角色机制）
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => None,
     }
 }
 
@@ -438,6 +439,14 @@ pub fn apply(
         FormatId::D2 => apply_d2(body, seed, dark, edges, mode),
         FormatId::Drawio => apply_drawio(body, seed, dark, edges, mode),
         FormatId::Excalidraw => apply_excalidraw(body, seed, dark, edges, mode),
+        // PlantUML 第一版不上色：原样返回（changed=false），与画布型同一口径
+        FormatId::PlantUml => Ok(PaletteApplyRes {
+            changed: false,
+            body: body.to_string(),
+            applied: 0,
+            skipped: 0,
+            styles_removed: 0,
+        }),
     }
 }
 
@@ -452,13 +461,23 @@ pub fn clear(body: &str, format: FormatId) -> PaletteApplyRes {
     match format {
         FormatId::Drawio => return clear_drawio(body),
         FormatId::Excalidraw => return clear_excalidraw(body),
+        // PlantUML 第一版没有配色块：原样返回"没变"（不能落到下面的 unreachable!）
+        FormatId::PlantUml => {
+            return PaletteApplyRes {
+                changed: false,
+                body: body.to_string(),
+                applied: 0,
+                skipped: 0,
+                styles_removed: 0,
+            }
+        }
         _ => {}
     }
     let (begin, end) = match format {
         FormatId::Mermaid => ("%% dgm-palette:begin", "%% dgm-palette:end"),
         FormatId::Dot => ("// dgm-palette:begin", "// dgm-palette:end"),
         FormatId::D2 => ("# dgm-palette:begin", "# dgm-palette:end"),
-        FormatId::Drawio | FormatId::Excalidraw => unreachable!(),
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => unreachable!(),
     };
     let (out, removed) = strip_block(body, begin, end);
     PaletteApplyRes {
@@ -480,13 +499,14 @@ pub fn block_palette(body: &str, format: FormatId) -> Option<String> {
     match format {
         FormatId::Drawio => return drawio_block_palette(body),
         FormatId::Excalidraw => return excalidraw_block_palette(body),
+        FormatId::PlantUml => return None,
         _ => {}
     }
     let marker = match format {
         FormatId::Mermaid => "%% dgm-palette:begin",
         FormatId::Dot => "// dgm-palette:begin",
         FormatId::D2 => "# dgm-palette:begin",
-        FormatId::Drawio | FormatId::Excalidraw => unreachable!(),
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => unreachable!(),
     };
     let line = body.lines().find(|l| l.trim_start().starts_with(marker))?;
     if let Some(rest) = line.split("id=").nth(1) {
@@ -504,7 +524,7 @@ pub fn block_palette(body: &str, format: FormatId) -> Option<String> {
 
 /// 探测：已经烘焙过就照它，否则按图的内容挑一个。
 pub fn probe(body: &str, format: FormatId) -> PaletteProbe {
-    if matches!(format, FormatId::Drawio | FormatId::Excalidraw) {
+    if matches!(format, FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml) {
         return PaletteProbe { baked: block_palette(body, format), suggested: None, why: None };
     }
     if let Some(baked) = block_palette(body, format) {
@@ -603,7 +623,7 @@ fn collect_signals(
                 }
             }
         }
-        FormatId::Drawio | FormatId::Excalidraw => return None,
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => return None,
     }
     Some((counts, text))
 }
@@ -623,7 +643,7 @@ pub fn annotate(body: &str, format: FormatId, dark: bool) -> Vec<PaletteLine> {
         FormatId::Mermaid => strip_block(body, "%% dgm-palette:begin", "%% dgm-palette:end"),
         FormatId::Dot => strip_block(body, "// dgm-palette:begin", "// dgm-palette:end"),
         FormatId::D2 => strip_block(body, "# dgm-palette:begin", "# dgm-palette:end"),
-        FormatId::Drawio | FormatId::Excalidraw => return Vec::new(),
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => return Vec::new(),
     };
 
     // 分组名的结构顺序（与 `apply` 同一份编号）
@@ -691,7 +711,7 @@ pub fn annotate(body: &str, format: FormatId, dark: bool) -> Vec<PaletteLine> {
                 ));
             }
         }
-        FormatId::Drawio | FormatId::Excalidraw => return Vec::new(),
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => return Vec::new(),
     }
 
     // 与 `apply` 用同一套判定：被跳过的（已有颜色）不在 `by_slot` 里
@@ -760,7 +780,7 @@ pub fn color_traces(body: &str, format: FormatId) -> usize {
         FormatId::Mermaid => strip_block(body, "%% dgm-palette:begin", "%% dgm-palette:end"),
         FormatId::Dot => strip_block(body, "// dgm-palette:begin", "// dgm-palette:end"),
         FormatId::D2 => strip_block(body, "# dgm-palette:begin", "# dgm-palette:end"),
-        FormatId::Drawio | FormatId::Excalidraw => (body.to_string(), false),
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => (body.to_string(), false),
     };
     let mut n = 0usize;
     for line in base.lines() {
@@ -784,7 +804,7 @@ pub fn color_traces(body: &str, format: FormatId) -> usize {
                     || t.contains("style.stroke")
                     || t.contains("style.font-color")
             }
-            FormatId::Drawio | FormatId::Excalidraw => false,
+            FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => false,
         };
         if hit {
             n += 1;
@@ -802,13 +822,13 @@ pub fn structure_sig(body: &str, format: FormatId) -> Option<String> {
         FormatId::Mermaid => strip_block(body, "%% dgm-palette:begin", "%% dgm-palette:end"),
         FormatId::Dot => strip_block(body, "// dgm-palette:begin", "// dgm-palette:end"),
         FormatId::D2 => strip_block(body, "# dgm-palette:begin", "# dgm-palette:end"),
-        FormatId::Drawio | FormatId::Excalidraw => return None,
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => return None,
     };
     let mut ids: Vec<String> = match format {
         FormatId::Mermaid => convert::flow_facts(&base).ok()?.nodes.into_iter().map(|n| n.id).collect(),
         FormatId::Dot => dot_nodes(&base).into_iter().map(|n| n.id).collect(),
         FormatId::D2 => d2_nodes(&base).nodes.into_iter().map(|n| n.id).collect(),
-        FormatId::Drawio | FormatId::Excalidraw => return None,
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => return None,
     };
     ids.sort();
     ids.dedup();
@@ -3159,6 +3179,23 @@ mod tests {
         // 画布型没有角色机制：返回 None，调用方就不注入（模型不会写出没人兑现的标记）
         assert!(prompt_rules(FormatId::Drawio).is_none());
         assert!(prompt_rules(FormatId::Excalidraw).is_none());
+        assert!(prompt_rules(FormatId::PlantUml).is_none());
+    }
+
+    /// PlantUML 第一版无配色：apply/clear/probe 都必须**原样返回而不是 panic**
+    /// （clear/block_palette 的早退 match 用 `_ => {}` 兜底，漏了专属分支会撞 unreachable!）。
+    #[test]
+    fn plantuml_palette_is_a_safe_noop() {
+        let src = "@startuml\nclass A\n@enduml\n";
+        let a = apply(src, FormatId::PlantUml, "pine", false, true, PaletteMode::OnlyUncolored).unwrap();
+        assert!(!a.changed && a.body == src);
+        let c = clear(src, FormatId::PlantUml);
+        assert!(!c.changed && c.body == src);
+        let p = probe(src, FormatId::PlantUml);
+        assert!(p.baked.is_none() && p.suggested.is_none());
+        assert!(annotate(src, FormatId::PlantUml, false).is_empty());
+        assert_eq!(color_traces(src, FormatId::PlantUml), 0);
+        assert!(structure_sig(src, FormatId::PlantUml).is_none());
     }
 
     #[test]

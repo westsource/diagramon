@@ -13,6 +13,7 @@ pub fn outline(format: FormatId, body: &str) -> Vec<OutlineGroup> {
         FormatId::D2 => d2(body),
         FormatId::Drawio => xml(body),
         FormatId::Excalidraw => json(body),
+        FormatId::PlantUml => plantuml(body),
     }
 }
 
@@ -1187,6 +1188,67 @@ fn d2(body: &str) -> Vec<OutlineGroup> {
         .collect()
 }
 
+/// PlantUML：行式扫声明（class / interface / enum / actor / participant / usecase /
+/// package / 状态转换起点）。与 lint 同一约束：只认能确证的声明行，不猜语义。
+fn plantuml(body: &str) -> Vec<OutlineGroup> {
+    let mut types = Vec::new();
+    let mut participants = Vec::new();
+    let mut packages = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (idx, raw) in body.lines().enumerate() {
+        let line = idx as u32 + 1;
+        let text = raw.trim();
+        let text = match text.find('\'') {
+            Some(at) => text[..at].trim(),
+            None => text,
+        };
+        let mut words = text.split_whitespace();
+        let kw = match words.next() {
+            Some(k) => k.to_ascii_lowercase(),
+            None => continue,
+        };
+        // 声明关键字后的第一个词是名字（可能带引号或 { 尾巴）
+        let name_of = |w: Option<&str>| -> Option<String> {
+            let w = w?;
+            let w = w.trim_matches('"').trim_end_matches('{').trim();
+            if w.is_empty() { None } else { Some(w.to_string()) }
+        };
+        match kw.as_str() {
+            "class" | "interface" | "enum" | "abstract" | "annotation" | "entity" | "database" | "component" | "usecase" => {
+                // abstract class X：abstract 后面还是关键字，取再下一个词
+                let mut next = words.next();
+                if kw == "abstract" && next.is_some_and(|w| w.eq_ignore_ascii_case("class")) {
+                    next = words.next();
+                }
+                if let Some(name) = name_of(next) {
+                    if seen.insert(format!("t:{name}")) {
+                        types.push(row(name, "node", line));
+                    }
+                }
+            }
+            "actor" | "participant" | "boundary" | "control" | "collections" | "queue" => {
+                if let Some(name) = name_of(words.next()) {
+                    if seen.insert(format!("p:{name}")) {
+                        participants.push(row(name, "node", line));
+                    }
+                }
+            }
+            "package" | "namespace" | "rectangle" | "folder" | "frame" | "cloud" | "node" | "artifact" => {
+                if let Some(name) = name_of(words.next()) {
+                    if seen.insert(format!("g:{name}")) {
+                        packages.push(row(name, "cluster", line));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    [group("类型", types), group("参与者", participants), group("分组", packages)]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 fn xml(body: &str) -> Vec<OutlineGroup> {
     let mut rows = Vec::new();
     for (idx, raw) in body.lines().enumerate() {
@@ -1593,5 +1655,25 @@ mod tests {
     fn invalid_body_yields_empty_outline_instead_of_panicking() {
         assert!(outline(FormatId::Excalidraw, "{ not json").is_empty());
         assert!(outline(FormatId::Mermaid, "").is_empty());
+    }
+
+    #[test]
+    fn plantuml_outline_groups_types_participants_packages() {
+        let src = "@startuml\npackage \"核心\" {\n  class 动物 {\n    +名字: String\n  }\n  interface 可叫\n}\nactor 用户\nparticipant 网关\n用户 -> 网关: 请求\n@enduml\n";
+        let g = outline(FormatId::PlantUml, src);
+        let by_title: std::collections::HashMap<_, _> = g.iter().map(|x| (x.title.as_str(), x)).collect();
+        let types: Vec<_> = by_title["类型"].rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(types.contains(&"动物") && types.contains(&"可叫"), "{types:?}");
+        let parts: Vec<_> = by_title["参与者"].rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(parts, vec!["用户", "网关"]);
+        assert_eq!(by_title["分组"].rows[0].name, "核心");
+        // 消息行不是声明
+        assert!(!types.contains(&"用户"), "时序参与者不该混进类型组");
+    }
+
+    #[test]
+    fn plantuml_outline_empty_body_is_empty() {
+        assert!(outline(FormatId::PlantUml, "").is_empty());
+        assert!(outline(FormatId::PlantUml, "@startuml\nA -> B: hi\n@enduml\n").is_empty());
     }
 }

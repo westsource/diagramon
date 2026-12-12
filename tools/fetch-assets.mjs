@@ -128,6 +128,15 @@ const MOUNTS = [
     needDirs: [],
     extra: [],
   },
+  {
+    // PlantUML 官方浏览器构建（@plantuml/core，TeaVM→JS + Graphviz WASM，见 tools/fetch-plantuml.mjs）。
+    // 与 D2 同一条红线：只进 assets/，不进 ui/（frontendDist 会把 ui 再嵌进 exe 一份）。
+    name: "plantuml",
+    from: mountSource(["tools", "plantuml"], "plantuml.js"),
+    entry: "plantuml.js",
+    needDirs: [],
+    extra: [],
+  },
 ];
 
 const TTY = process.stdout.isTTY;

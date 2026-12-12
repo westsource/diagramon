@@ -186,5 +186,6 @@ mod tests {
         assert_eq!(serde_json::from_value::<AiIntent>(json!("vision")).unwrap(), AiIntent::Vision);
         assert_eq!(serde_json::from_value::<AiIntent>(json!("explain")).unwrap(), AiIntent::Explain);
         assert_eq!(serde_json::from_value::<FormatId>(json!("excalidraw")).unwrap(), FormatId::Excalidraw);
+        assert_eq!(serde_json::from_value::<FormatId>(json!("plantuml")).unwrap(), FormatId::PlantUml);
     }
 }

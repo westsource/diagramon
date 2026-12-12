@@ -101,7 +101,7 @@ window.DGM = window.DGM || {};
   function outputFormatId(d) {
     const v = state.ui.aiOutputFormat || "follow";
     if (v === "follow") return d ? d.format : "mermaid";
-    if (v === "mermaid" || v === "dot" || v === "d2") return v;
+    if (v === "mermaid" || v === "dot" || v === "d2" || v === "plantuml") return v;
     // 画布格式不直出：先 Mermaid，再转换。
     return "mermaid";
   }
@@ -255,6 +255,7 @@ window.DGM = window.DGM || {};
   function langToFormat(lang) {
     if (lang === "dot" || lang === "graphviz") return "dot";
     if (lang === "d2") return "d2";
+    if (lang === "puml" || lang === "plantuml" || lang === "iuml") return "plantuml";
     if (lang === "xml") return "drawio";
     if (lang === "json") return "excalidraw";
     return "mermaid";

@@ -100,7 +100,7 @@ worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: 
 connect-src 'self' data: blob: http://ipc.localhost https://ipc.localhost; \
 font-src 'self' data:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'";
 
-/// 承载页（`/drawio/`、`/excalidraw/`、`/graphviz/`、`/mermaid/`、`/d2/`、`/mermaid-elk/`）的策略。
+/// 承载页（`/drawio/`、`/excalidraw/`、`/graphviz/`、`/mermaid/`、`/d2/`、`/mermaid-elk/`、`/plantuml/`）的策略。
 ///
 /// 与外壳页只差两处，都是被第三方引擎逼出来的：
 /// * `script-src` 多 `'unsafe-inline' 'unsafe-eval'` —— 我们自己写的两份承载页有内联脚本，

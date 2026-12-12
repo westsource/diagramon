@@ -13,7 +13,7 @@ use app_ipc::FormatId;
 ///   否则从块内往下挪一行，状态栏的作用域会闪一下消失。
 /// 也就是说：光标行上的 `end` 不参与弹栈。
 pub fn current_scope(format: FormatId, body: &str, line: u32) -> String {
-    if !matches!(format, FormatId::Mermaid | FormatId::Dot | FormatId::D2) {
+    if !matches!(format, FormatId::Mermaid | FormatId::Dot | FormatId::D2 | FormatId::PlantUml) {
         return String::new();
     }
     let upto = line.max(1) as usize;
@@ -65,6 +65,26 @@ pub fn current_scope(format: FormatId, body: &str, line: u32) -> String {
                     } else {
                         stack.push(name);
                     }
+                } else if text == "}" && !on_caret_line {
+                    stack.pop();
+                }
+            }
+            FormatId::PlantUml => {
+                // package / namespace / rectangle 等分组块：`package "名" {`（一层花括号 = 一层作用域）
+                let first = text.split_whitespace().next().unwrap_or("");
+                if matches!(
+                    first.to_ascii_lowercase().as_str(),
+                    "package" | "namespace" | "rectangle" | "folder" | "frame" | "cloud" | "node" | "artifact"
+                ) && text.contains('{')
+                {
+                    let name = text
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .trim_matches('"')
+                        .trim_end_matches('{')
+                        .trim();
+                    stack.push(if name.is_empty() { "(匿名)".into() } else { name.to_string() });
                 } else if text == "}" && !on_caret_line {
                     stack.pop();
                 }
@@ -127,5 +147,14 @@ mod tests {
     #[test]
     fn line_beyond_end_of_file_does_not_panic() {
         assert_eq!(current_scope(FormatId::Mermaid, MMD, 999), "");
+    }
+
+    #[test]
+    fn plantuml_scope_tracks_package_blocks() {
+        let src = "@startuml\npackage \"核心\" {\n  class A\n}\nclass B\n@enduml\n";
+        assert_eq!(current_scope(FormatId::PlantUml, src, 2), "核心", "package 行本身算在内");
+        assert_eq!(current_scope(FormatId::PlantUml, src, 3), "核心");
+        assert_eq!(current_scope(FormatId::PlantUml, src, 4), "核心", "收尾 }} 行仍算在内");
+        assert_eq!(current_scope(FormatId::PlantUml, src, 5), "", "块外出作用域");
     }
 }

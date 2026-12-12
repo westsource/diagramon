@@ -105,7 +105,7 @@ PROBE_JS = r"""
   // 1) 契约：格式注册表由 Rust 下发
   const info = await invoke("app_info");
   ok("app_info 版本为 3.0.0", info && info.version === "3.0.0", info && info.version);
-  ok("app_info 带四种格式", info && info.formats && info.formats.length === 4, info && info.formats && info.formats.map(f => f.id).join(","));
+  ok("app_info 带六种格式", info && info.formats && info.formats.length === 6, info && info.formats && info.formats.map(f => f.id).join(","));
   ok("画布型 split_view=false", info.formats.filter(f => ["drawio", "excalidraw"].includes(f.id)).every(f => f.split_view === false));
 
   // 2) 设置：默认值 + 局部更新（未提及的字段不能被清掉）

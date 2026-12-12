@@ -417,12 +417,13 @@ digraph Pipeline {
     mermaid: "flowchart TD\n    A([开始]) --> B[第一步]\n    B --> C{判断}\n    C -- 是 --> D([结束])\n    C -- 否 --> B\n",
     dot: "digraph G {\n    rankdir=LR;\n    node [shape=box];\n    A -> B -> C;\n}\n",
     d2: "direction: right\n前端应用 -> 网关: HTTPS 请求\n网关 -> 用户服务: 令牌校验\n用户服务 -> 数据库: SELECT users\n",
+    plantuml: "@startuml\nclass 动物 {\n  +名字: String\n  +发声()\n}\nclass 狗 {\n  +吠叫()\n}\n动物 <|-- 狗\n@enduml\n",
     drawio: '<?xml version="1.0" encoding="UTF-8"?>\n<mxfile host="Diagramon">\n  <diagram name="Page-1" id="p1">\n    <mxGraphModel dx="800" dy="600" grid="1" page="1">\n      <root>\n        <mxCell id="0" />\n        <mxCell id="1" parent="0" />\n      </root>\n    </mxGraphModel>\n  </diagram>\n</mxfile>\n',
     excalidraw: '{\n  "type": "excalidraw",\n  "version": 2,\n  "source": "https://diagramon.app",\n  "elements": [],\n  "appState": { "viewBackgroundColor": "#ffffff" }\n}\n',
   };
 
   // 顺序必须与 crates/app-core/src/format.rs 的 registry() 一致（**Mermaid**、drawio、
-  // Excalidraw、DOT、D2）：「新建」对话框、「转换为」下拉、能力一览都直接吃这个顺序。
+  // Excalidraw、DOT、D2、PlantUML）：「新建」对话框、「转换为」下拉、能力一览都直接吃这个顺序。
   // ⚠️ 这份 mock 是浏览器原型没有 Rust 时的替身，抄了一份清单；registry 改顺序时**这里也要改**
   // （2026-11-04 Mermaid 提到第一位就是这么同步的，`ui_probe` 现在有一条断言钉住卡片顺序）。
   const FORMATS = [
@@ -461,6 +462,13 @@ digraph Pipeline {
       convert_to: ["drawio"], layouts: ["dagre", "elk", "tala"],
       note_zh: "文本图表，支持源码 / 分屏 / 预览三态；三种布局引擎（tala 较慢）", note_en: "Text-based: source / split / preview, three layout engines (tala is slower)",
       default_body: NEW_BODIES.d2,
+    },
+    {
+      id: "plantuml", name: "PlantUML", short: "Pml", exts: [".puml", ".plantuml", ".iuml"],
+      surface: "text", split_view: true, ai: true,
+      convert_to: [], layouts: [],
+      note_zh: "文本 UML，支持源码 / 分屏 / 预览三态；类 / 时序 / 用例 / 活动等全图型", note_en: "Text UML: source / split / preview; class, sequence, use-case, activity and more",
+      default_body: NEW_BODIES.plantuml,
     },
   ];
 
@@ -856,7 +864,7 @@ digraph Pipeline {
             }
             const name = p.split(/[\\/]/).pop() || p;
             const ext = (name.split(".").pop() || "").toLowerCase();
-            const fid = ext === "dot" || ext === "gv" ? "dot" : ext === "d2" ? "d2" : ext === "drawio" ? "drawio" : ext === "excalidraw" ? "excalidraw" : "mermaid";
+            const fid = ext === "dot" || ext === "gv" ? "dot" : ext === "d2" ? "d2" : ext === "drawio" ? "drawio" : ext === "excalidraw" ? "excalidraw" : ext === "puml" || ext === "plantuml" || ext === "iuml" ? "plantuml" : "mermaid";
             const f = this._fmt(fid);
             const doc = {
               id: this._newId("o"),
@@ -1522,6 +1530,17 @@ digraph Pipeline {
             }
           }
         });
+      } else if (d.format === "plantuml") {
+        // 与 Rust 侧 outline.rs::plantuml 同口径的行式扫描（mock 只演示界面）
+        lines.forEach((ln, i) => {
+          const t = ln.replace(/'.*$/, "").trim();
+          const m = t.match(/^(class|interface|enum|actor|participant|usecase|package|namespace)\s+"?([\w\u4e00-\u9fff]+)/i);
+          if (m) {
+            const kw = m[1].toLowerCase();
+            const grp = kw === "package" || kw === "namespace" ? "分组" : kw === "actor" || kw === "participant" ? "参与者" : "类型";
+            push(grp, { name: m[2], kind: grp === "分组" ? "cluster" : "node", line: i + 1 });
+          }
+        });
       } else if (d.format === "drawio") {
         lines.forEach((ln, i) => {
           const m = ln.match(/<mxCell id="([^"]+)"\s+value="([^"]*)"/);
@@ -1533,7 +1552,7 @@ digraph Pipeline {
           if (m) push("场景元素", { name: m[1], kind: "element", line: i + 1 });
         });
       }
-      const order = ["泳道 lane", "子图 subgraph", "子图 cluster", "容器", "节点", "边", "图元 mxCell", "场景元素"];
+      const order = ["泳道 lane", "子图 subgraph", "子图 cluster", "容器", "类型", "参与者", "分组", "节点", "边", "图元 mxCell", "场景元素"];
       return order.filter((k) => groups[k]).map((k) => groups[k]);
     },
 
@@ -1554,6 +1573,10 @@ digraph Pipeline {
           if (/\{$/.test(t)) {
             const name = t.replace(/\{$/, "").replace(/:$/, "").trim();
             if (name && !/^(classes|vars|layers|scenarios|steps|style|direction|title|label)$/.test(name)) stack.push(name);
+          } else if (/^}\s*$/.test(t)) stack.pop();
+        } else if (d.format === "plantuml") {
+          if (/^(package|namespace|rectangle|folder|frame|cloud|node|artifact)\b.*\{/i.test(t)) {
+            stack.push((t.split(/\s+/)[1] || "").replace(/"/g, "").replace(/\{$/, "") || "(匿名)");
           } else if (/^}\s*$/.test(t)) stack.pop();
         }
       }

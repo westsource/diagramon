@@ -3,7 +3,7 @@
 [English](README.md)
 
 一个**本地优先**的多格式图表编辑器：**Mermaid**、**Graphviz DOT**、**D2**、**drawio**、
-**Excalidraw** 五种格式在同一个窗口里编辑、实时预览、互相转换。AI 不另开一个网页另画一张图，
+**Excalidraw**、**PlantUML** 六种格式在同一个窗口里编辑、实时预览、互相转换。AI 不另开一个网页另画一张图，
 而是和你编辑**同一份源码** —— 它读的是你正在改的这份图，写回的是可 diff、可回滚、可评审的代码，
 渲染失败时把出错的行列回灌给它自己修。渲染、校验、转换全部在本机完成，只有你主动使用 AI 时，
 内容才会发往你自己选定的上游。
@@ -33,7 +33,7 @@ token 花在哪个环节说不清；写着真实服务名和内网域名的架�
 
 ## 我们的做法
 
-**1. 让 AI 的产物是源码，不是截图。** 五种格式落盘全是文本（`.mmd` / `.dot` / `.d2` / mxfile XML /
+**1. 让 AI 的产物是源码，不是截图。** 六种格式落盘全是文本（`.mmd` / `.dot` / `.d2` / `.puml` / mxfile XML /
 场景 JSON），AI 写出来的东西可 diff、可回滚、可进仓库、可评审 —— 这是"人和 AI 共同维护同一张图"的前提。
 
 **2. AI 读的就是你正在编辑的这份图。** 同一文档只有一条按时间排序的对话，生图 / 识图 / 改图 / 解图
@@ -51,7 +51,7 @@ token 花在哪个环节说不清；写着真实服务名和内网域名的架�
 自建端点），密钥只存在 Rust 进程内（Windows DPAPI / macOS 钥匙串 Keychain / Linux Secret Service 密钥环），前端拿不到；只有你主动用 AI 时内容才发往你选定
 的上游，首次外发前先告诉你要发什么；用量只计供应商实报的 token。想让它按你的习惯画，就把偏好存进
 长期记忆（你确认后才生效）。配色也不靠模型随手挑色值：它只标「这是主链路 / 判断 / 数据 / 外部 / 异常」，
-色值由应用的色系表落地 —— 换色系不改一个字的正文。要落地成能继续拖的图，AI 产物可直接进五种格式之一，drawio / Excalidraw
+色值由应用的色系表落地 —— 换色系不改一个字的正文。要落地成能继续拖的图，AI 产物可直接进六种格式之一，drawio / Excalidraw
 由承载页现场转换 —— 生成的终点是可编辑的画布，不是一张静态图。
 
 ## 界面截图
@@ -75,8 +75,8 @@ token 花在哪个环节说不清；写着真实服务名和内网域名的架�
 ## 功能特性
 
 ### 编辑
-- **五种格式、多标签**：`Mermaid`（`.mmd` / `.mermaid`）、`Graphviz DOT`（`.dot` / `.gv`）、`D2`（`.d2`）、
-  `drawio`（`.drawio`）、`Excalidraw`（`.excalidraw`）并排编辑；标签溢出时滚入视野、滚轮横滚、两端渐隐，
+- **六种格式、多标签**：`Mermaid`（`.mmd` / `.mermaid`）、`Graphviz DOT`（`.dot` / `.gv`）、`D2`（`.d2`）、
+  `drawio`（`.drawio`）、`Excalidraw`（`.excalidraw`）、`PlantUML`（`.puml` / `.plantuml` / `.iuml`）并排编辑；标签溢出时滚入视野、滚轮横滚、两端渐隐，
   `Ctrl+Tab` / `Ctrl+PgUp` 循环切换
 - **泳道图**：Mermaid 12 的 `swimlane-beta` 头部直接可用 —— 顶层 `subgraph` 就是泳道，节点/连线仍是
   flowchart 语法；泳道图固定用 `swimlane` 布局（顶栏不会给一个切不动的布局按钮），可转 DOT / D2 /
@@ -206,8 +206,8 @@ Wayland 下应用内截屏默认关闭（桌面合成器缺 screencopy 协议）
 
 - **语言 / 框架**：Rust（2021 版次）+ Tauri 2，界面跑在系统 WebView（Windows 上是 WebView2，macOS 上是 WKWebView，Linux 上是 WebKitGTK）
 - **前端**：无框架、无构建链、零 CDN；编辑器是随包的 CodeMirror 6
-- **渲染**：Mermaid（打包 JS）· Graphviz（WASM）· D2（官方 wasm 构建）· drawio（裁剪运行时）·
-  Excalidraw（本地打包）—— 全部随安装包分发，本地运行
+- **渲染**：Mermaid（打包 JS）· Graphviz（WASM）· D2（官方 wasm 构建）· PlantUML（官方 TeaVM JS 构建 +
+  Graphviz WASM 布局）· drawio（裁剪运行时）· Excalidraw（本地打包）—— 全部随安装包分发，本地运行
 - **AI**：Rust 侧 `reqwest` + SSE 流式，凭据走 DPAPI（Windows）、钥匙串（macOS）或 Secret Service（Linux）
 - **打包**：NSIS 安装包（Windows）、通用 dmg（macOS）与 AppImage / deb（Linux），渲染运行时与前端资源一并入包
 

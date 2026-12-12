@@ -90,6 +90,76 @@ pub fn mermaid_is_architecture(body: &str) -> bool {
     mermaid_header_keyword(body).is_some_and(|kw| kw == "architecture-beta")
 }
 
+/// 按**正文内容**推断格式（打开文件时给"自动选择引擎"用）。
+///
+/// 只认**确证的头部/包裹**，认不出返回 `None`（调用方保留扩展名的判断，绝不猜）：
+/// * PlantUML：`@start…` 包裹（@startuml/@startjson/@startgantt… 全族）；
+/// * drawio：`<mxfile` / `<mxGraphModel`（允许前置 `<?xml` 声明与空白）；
+/// * Excalidraw：JSON 且带 `"type": "excalidraw"`；
+/// * DOT：`(strict )?(di)graph` 开头（DOT 的固定头部）；
+/// * Mermaid：首个有效头部关键字在注册图种清单里（复用泳道/架构那套跳过规则）。
+///
+/// D2 **没有确证头部**（`direction:` 可省、`a -> b` 与 PlantUML 时序消息同形），
+/// 刻意不猜 —— 认不出时由扩展名兜底，这正是"只报能确证的"同一约束。
+pub fn sniff(body: &str) -> Option<FormatId> {
+    let text = body.trim_start_matches('\u{feff}');
+    let head = text.trim_start();
+    if head.starts_with("@start") {
+        return Some(FormatId::PlantUml);
+    }
+    let xml_head = head.strip_prefix("<?xml").map(|rest| {
+        // 跳过 XML 声明到 `?>` 之后
+        rest.find("?>").map(|at| rest[at + 2..].trim_start()).unwrap_or(rest)
+    }).unwrap_or(head);
+    if xml_head.starts_with("<mxfile") || xml_head.starts_with("<mxGraphModel") {
+        return Some(FormatId::Drawio);
+    }
+    if head.starts_with('{') && head.contains("\"type\"") && head.contains("\"excalidraw\"") {
+        return Some(FormatId::Excalidraw);
+    }
+    // Mermaid 的首个有效头部关键字（跳过 front matter / init 指令 / 注释）。
+    // 先算它：`graph` 一词 DOT 与 Mermaid 共用，要看方向参数才能分清（见下）。
+    let kw = mermaid_header_keyword(text);
+    let first_word = head.split_whitespace().next().unwrap_or("");
+    let dot_head = if first_word.eq_ignore_ascii_case("strict") {
+        head.split_whitespace().nth(1).unwrap_or("")
+    } else {
+        first_word
+    };
+    if dot_head.eq_ignore_ascii_case("digraph") {
+        return Some(FormatId::Dot);
+    }
+    if dot_head.eq_ignore_ascii_case("graph") {
+        // `graph {` / `graph 名 {` 是 DOT；`graph LR` / `graph TD` 是 Mermaid。
+        // 分不清（裸 `graph`）时不猜，返回 None 由扩展名兜底。
+        let rest = head[dot_head.len()..].trim_start();
+        let next = rest.split_whitespace().next().unwrap_or("");
+        const MERMAID_DIRS: &[&str] = &["lr", "rl", "td", "tb", "bt"];
+        if MERMAID_DIRS.contains(&next.to_ascii_lowercase().as_str()) {
+            return Some(FormatId::Mermaid);
+        }
+        if rest.starts_with('{') || (!next.is_empty() && rest.contains('{')) {
+            return Some(FormatId::Dot);
+        }
+        return None;
+    }
+    if let Some(kw) = kw {
+        const MERMAID_HEADERS: &[&str] = &[
+            "flowchart", "swimlane-beta", "architecture-beta", "mindmap",
+            "sequencediagram", "classdiagram", "statediagram", "statediagram-v2",
+            "erdiagram", "gantt", "pie", "journey", "gitgraph", "timeline",
+            "quadrantchart", "xychart-beta", "block-beta", "c4context", "c4container",
+            "c4component", "c4dynamic", "c4deployment", "requirementdiagram", "kanban",
+            "sankey-beta", "packet-beta", "radar-beta", "treeview-beta", "treemap-beta",
+            "venn-beta", "cynefin-beta", "ishikawa-beta", "wardley-beta", "usecase", "info",
+        ];
+        if MERMAID_HEADERS.contains(&kw.as_str()) {
+            return Some(FormatId::Mermaid);
+        }
+    }
+    None
+}
+
 const MERMAID_BODY: &str = "flowchart TD\n    A([开始]) --> B[第一步]\n    B --> C{判断}\n    C -- 是 --> D([结束])\n    C -- 否 --> B\n";
 
 const DOT_BODY: &str = "digraph G {\n    rankdir=LR;\n    node [shape=box, style=\"rounded,filled\"];\n    A -> B -> C;\n}\n";
@@ -97,11 +167,15 @@ const DOT_BODY: &str = "digraph G {\n    rankdir=LR;\n    node [shape=box, style
 /// D2 的默认正文：**已实测能被渲染器接受的**中文示例（别自创语法 —— D2 的语法很挑）。
 const D2_BODY: &str = "direction: right\n前端应用 -> 网关: HTTPS 请求\n网关 -> 用户服务: 令牌校验\n用户服务 -> 数据库: SELECT users\n";
 
+/// PlantUML 的默认正文：**spike 实测能被 @plantuml/core 1.2026.10 渲染的**中文类图
+/// （继承 + 组合，走 Graphviz WASM 布局；见 tools/dev/plantuml_spike.py）。
+const PLANTUML_BODY: &str = "@startuml\nclass 动物 {\n  +名字: String\n  +发声()\n}\nclass 狗 {\n  +吠叫()\n}\n动物 <|-- 狗\n@enduml\n";
+
 const DRAWIO_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mxfile host=\"Diagramon\">\n  <diagram name=\"Page-1\" id=\"p1\">\n    <mxGraphModel dx=\"800\" dy=\"600\" grid=\"1\" page=\"1\">\n      <root>\n        <mxCell id=\"0\" />\n        <mxCell id=\"1\" parent=\"0\" />\n      </root>\n    </mxGraphModel>\n  </diagram>\n</mxfile>\n";
 
 const EXCALIDRAW_BODY: &str = "{\n  \"type\": \"excalidraw\",\n  \"version\": 2,\n  \"source\": \"https://diagramon.app\",\n  \"elements\": [],\n  \"appState\": { \"viewBackgroundColor\": \"#ffffff\" }\n}\n";
 
-/// 五种格式的能力位。顺序即 UI 显示顺序：**Mermaid**、drawio、Excalidraw、DOT、D2 ——
+/// 六种格式的能力位。顺序即 UI 显示顺序：**Mermaid**、drawio、Excalidraw、DOT、D2、PlantUML ——
 /// 「新建」对话框、标签条「转换」下拉、「转换能力一览」（方向清单与矩阵）、命令面板
 /// 都直接吃这一份顺序，**别在前端再排第二次**（浏览器原型的 mock 除外，它没有 Rust）。
 pub fn registry() -> Vec<FormatInfo> {
@@ -197,6 +271,24 @@ pub fn registry() -> Vec<FormatInfo> {
             note_en: "Text-based: source / split / preview, three layout engines (tala is slower)".into(),
             default_body: D2_BODY.into(),
         },
+        FormatInfo {
+            id: FormatId::PlantUml,
+            name: "PlantUML".into(),
+            short: "Pml".into(),
+            exts: vec![".puml".into(), ".plantuml".into(), ".iuml".into()],
+            surface: Surface::Text,
+            split_view: true,
+            ai: true,
+            // 第一版不做转换：PlantUML → Mermaid 只有 class/sequence 子集可行，
+            // 每个图型都要单独决定丢什么（参照 DOT → Mermaid 的实验方向标注），后续单独立项。
+            convert_to: vec![],
+            // 布局引擎是源码内 pragma（!pragma layout），不是外部开关 —— 同 architecture-beta 的哲学
+            layouts: vec![],
+            looks: vec![],
+            note_zh: "文本 UML，支持源码 / 分屏 / 预览三态；类 / 时序 / 用例 / 活动等全图型".into(),
+            note_en: "Text UML: source / split / preview; class, sequence, use-case, activity and more".into(),
+            default_body: PLANTUML_BODY.into(),
+        },
     ]
 }
 
@@ -205,7 +297,7 @@ pub fn info(id: FormatId) -> FormatInfo {
     registry()
         .into_iter()
         .find(|f| f.id == id)
-        .expect("registry() 覆盖全部五种格式")
+        .expect("registry() 覆盖全部六种格式")
 }
 
 /// 新建文档时的默认正文。
@@ -275,13 +367,13 @@ mod tests {
     #[test]
     fn registry_covers_every_format_exactly_once() {
         let r = registry();
-        assert_eq!(r.len(), 5);
-        for id in [FormatId::Mermaid, FormatId::Dot, FormatId::D2, FormatId::Drawio, FormatId::Excalidraw] {
+        assert_eq!(r.len(), 6);
+        for id in [FormatId::Mermaid, FormatId::Dot, FormatId::D2, FormatId::Drawio, FormatId::Excalidraw, FormatId::PlantUml] {
             assert_eq!(r.iter().filter(|f| f.id == id).count(), 1, "{id:?} 出现次数不为 1");
         }
     }
 
-    /// 显示顺序是产品决定的：**Mermaid**、drawio、Excalidraw、DOT、D2。
+    /// 显示顺序是产品决定的：**Mermaid**、drawio、Excalidraw、DOT、D2、PlantUML。
     /// 「新建」对话框、「转换」下拉、「转换能力一览」的方向清单与矩阵都吃这个顺序 ——
     /// 前端不再排第二次，所以这里一旦被改动，四处会一起变（这是有意的）。
     /// Mermaid 排第一是 2026-11-04 的产品要求（新建时最常选它）。
@@ -290,7 +382,7 @@ mod tests {
         let order: Vec<FormatId> = registry().iter().map(|f| f.id).collect();
         assert_eq!(
             order,
-            vec![FormatId::Mermaid, FormatId::Drawio, FormatId::Excalidraw, FormatId::Dot, FormatId::D2]
+            vec![FormatId::Mermaid, FormatId::Drawio, FormatId::Excalidraw, FormatId::Dot, FormatId::D2, FormatId::PlantUml]
         );
     }
 
@@ -309,7 +401,7 @@ mod tests {
     fn only_mermaid_and_d2_are_conversion_sources() {
         assert_eq!(convert_targets(FormatId::Mermaid).len(), 4);
         assert_eq!(convert_targets(FormatId::D2), vec![FormatId::Drawio]);
-        for id in [FormatId::Drawio, FormatId::Excalidraw] {
+        for id in [FormatId::Drawio, FormatId::Excalidraw, FormatId::PlantUml] {
             assert!(convert_targets(id).is_empty(), "{id:?} 不应作为转换源");
         }
         // 反向（D2 → Mermaid / DOT）明确不做：D2 是那两者的超集
@@ -329,15 +421,15 @@ mod tests {
             info(FormatId::Mermaid).looks,
             vec!["auto", "classic", "neo", "handDrawn"]
         );
-        for id in [FormatId::Dot, FormatId::D2, FormatId::Drawio, FormatId::Excalidraw] {
+        for id in [FormatId::Dot, FormatId::D2, FormatId::Drawio, FormatId::Excalidraw, FormatId::PlantUml] {
             assert!(info(id).looks.is_empty(), "{id:?} 不应有外观模式");
         }
     }
 
-    /// 文本型的三种格式都要有可渲染的默认正文（新建出来不能是空预览 + 报错面板）。
+    /// 文本型的四种格式都要有可渲染的默认正文（新建出来不能是空预览 + 报错面板）。
     #[test]
     fn text_formats_ship_a_default_body() {
-        for id in [FormatId::Mermaid, FormatId::Dot, FormatId::D2] {
+        for id in [FormatId::Mermaid, FormatId::Dot, FormatId::D2, FormatId::PlantUml] {
             let f = info(id);
             assert_eq!(f.surface, Surface::Text);
             assert!(f.split_view && f.ai, "{id:?} 是文本型，应有分屏与 AI 直出");
@@ -355,5 +447,47 @@ mod tests {
         // 未知扩展名回退 Mermaid（不报错）
         assert_eq!(FormatId::from_ext(".nope"), FormatId::Mermaid);
         assert_eq!(FormatId::from_ext(""), FormatId::Mermaid);
+    }
+
+    #[test]
+    fn sniff_recognizes_confirmed_headers() {
+        assert_eq!(sniff("@startuml\nA -> B: hi\n@enduml"), Some(FormatId::PlantUml));
+        assert_eq!(sniff("@startjson\n{}\n@endjson"), Some(FormatId::PlantUml));
+        assert_eq!(sniff("  \n@startuml\nclass A\n@enduml"), Some(FormatId::PlantUml), "前置空白不影响");
+        assert_eq!(sniff(DRAWIO_BODY), Some(FormatId::Drawio));
+        assert_eq!(sniff("<mxGraphModel><root/></mxGraphModel>"), Some(FormatId::Drawio));
+        assert_eq!(sniff(EXCALIDRAW_BODY), Some(FormatId::Excalidraw));
+        assert_eq!(sniff(DOT_BODY), Some(FormatId::Dot));
+        assert_eq!(sniff("strict digraph G { a -> b }"), Some(FormatId::Dot));
+        assert_eq!(sniff("graph G { a -- b }"), Some(FormatId::Dot));
+        assert_eq!(sniff(MERMAID_BODY), Some(FormatId::Mermaid));
+        assert_eq!(sniff("graph LR\n A-->B"), Some(FormatId::Mermaid), "graph + 方向是 Mermaid");
+        assert_eq!(sniff("%% 注释\nsequenceDiagram\n A->>B: hi"), Some(FormatId::Mermaid));
+        assert_eq!(sniff("---\ntitle: x\n---\nflowchart TD\n A-->B"), Some(FormatId::Mermaid), "front matter 跳过");
+        assert_eq!(sniff(PLANTUML_BODY), Some(FormatId::PlantUml));
+    }
+
+    #[test]
+    fn sniff_never_guesses_without_a_confirmed_header() {
+        // D2 没有确证头部：不猜（由扩展名兜底）
+        assert_eq!(sniff(D2_BODY), None);
+        assert_eq!(sniff("a -> b\nb -> c"), None);
+        assert_eq!(sniff(""), None);
+        assert_eq!(sniff("随便一段文字"), None);
+        // 裸 graph 分不清 DOT/Mermaid：不猜
+        assert_eq!(sniff("graph"), None);
+        // 只是标签里出现关键字不算
+        assert_eq!(sniff("A[flowchart] --> B"), None);
+    }
+
+    /// 每种格式的默认正文都必须能被自己认出来（新建→保存→重开不漂格式）。
+    #[test]
+    fn sniff_round_trips_every_default_body() {
+        for f in registry() {
+            if f.id == FormatId::D2 {
+                continue; // D2 无确证头部，见 sniff_never_guesses
+            }
+            assert_eq!(sniff(&f.default_body), Some(f.id), "{:?} 的默认正文应被认出自己", f.id);
+        }
     }
 }

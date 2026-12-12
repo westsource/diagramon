@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 五种格式。`rename_all = "lowercase"` ⇒ 前端拿到 `"mermaid" | "dot" | "d2" | "drawio" | "excalidraw"`。
+/// 六种格式。`rename_all = "lowercase"` ⇒ 前端拿到 `"mermaid" | "dot" | "d2" | "drawio" | "excalidraw" | "plantuml"`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FormatId {
@@ -14,6 +14,7 @@ pub enum FormatId {
     D2,
     Drawio,
     Excalidraw,
+    PlantUml,
 }
 
 impl FormatId {
@@ -24,6 +25,7 @@ impl FormatId {
             Self::D2 => "d2",
             Self::Drawio => "drawio",
             Self::Excalidraw => "excalidraw",
+            Self::PlantUml => "plantuml",
         }
     }
 
@@ -34,6 +36,7 @@ impl FormatId {
             "d2" => Self::D2,
             "drawio" => Self::Drawio,
             "excalidraw" => Self::Excalidraw,
+            "puml" | "plantuml" | "iuml" => Self::PlantUml,
             _ => Self::Mermaid,
         }
     }
@@ -45,6 +48,7 @@ impl FormatId {
             "d2" => Some(Self::D2),
             "drawio" => Some(Self::Drawio),
             "excalidraw" => Some(Self::Excalidraw),
+            "plantuml" => Some(Self::PlantUml),
             _ => None,
         }
     }

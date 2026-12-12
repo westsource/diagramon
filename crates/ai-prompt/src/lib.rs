@@ -12,6 +12,7 @@ fn format_name(id: FormatId) -> &'static str {
         FormatId::D2 => "D2",
         FormatId::Drawio => "drawio（mxfile XML）",
         FormatId::Excalidraw => "Excalidraw（场景 JSON）",
+        FormatId::PlantUml => "PlantUML",
     }
 }
 
@@ -52,6 +53,15 @@ fn format_rules(id: FormatId) -> &'static str {
         FormatId::Excalidraw => {
             "输出 Excalidraw 场景 JSON：顶层要有 type=\"excalidraw\"、version、elements 数组、appState；\
              每个元素带 id/type/x/y/width/height。"
+        }
+        FormatId::PlantUml => {
+            "语法要点（PlantUML ≠ Mermaid，别混用）：整段用 `@startuml` 开头、`@enduml` 结尾；\n\
+             时序图消息写 `A -> B: 说明`（虚线回信用 `-->`，参与者用 `participant` / `actor` 声明）；\n\
+             类图写 `class 名称 { +字段: 类型\\n+方法() }`，继承 `父 <|-- 子`，组合 `整体 *-- 部分`，聚合 `o--`；\n\
+             用例图 `actor 用户` + `usecase 名称`，连线 `-->`；活动图用 `start` / `:动作;` / `if (条件) then (是) … else (否) … endif` / `stop`；\n\
+             状态图 `[*] --> 状态`，转换 `状态A --> 状态B: 事件`；\n\
+             注释用单引号 `'`；外观用 `skinparam`；分组用 `package \"名\" { … }`。\n\
+             **不要**写 Mermaid 的 `flowchart` / `subgraph` / `%%`，也不要用 ``` 之外的围栏。"
         }
     }
 }
@@ -573,6 +583,8 @@ pub fn extract_code(text: &str, format: FormatId) -> Option<String> {
         }
         FormatId::Drawio => body.starts_with("<?xml") || body.starts_with("<mxfile") || body.starts_with("<mxGraphModel"),
         FormatId::Excalidraw => body.starts_with('{') && body.ends_with('}'),
+        // PlantUML 的固定包裹：@startuml … @enduml（@startjson/@startgantt 等变体也认 @start 前缀）
+        FormatId::PlantUml => body.starts_with("@start"),
     };
     if looks_like_code {
         Some(body.to_string())
@@ -1035,5 +1047,23 @@ mod tests {
         let with = build_messages(FormatId::Dot, AiIntent::Generate, "画个依赖图", None, None, &[]);
         let without = build_messages(FormatId::Dot, AiIntent::Generate, "画个依赖图", None, None, &[ctx_file("meta.txt", "  ")]);
         assert_eq!(with, without);
+    }
+
+    #[test]
+    fn plantuml_prompt_names_wrappers_and_forbids_mermaid() {
+        let p = system_prompt(FormatId::PlantUml, AiIntent::Generate);
+        assert!(p.contains("PlantUML"), "{p}");
+        assert!(p.contains("@startuml") && p.contains("@enduml"), "语法要点必须给包裹写法");
+        assert!(p.contains("flowchart"), "要明说别混用 Mermaid 头部");
+    }
+
+    #[test]
+    fn plantuml_bare_code_is_recognized_by_start_prefix() {
+        let src = "@startuml\nA -> B: hi\n@enduml";
+        assert_eq!(extract_code(src, FormatId::PlantUml).as_deref(), Some(src));
+        assert_eq!(extract_code("抱歉，我画不了。", FormatId::PlantUml), None);
+        // 围栏形式照常能收
+        let fenced = "```plantuml\n@startuml\nclass A\n@enduml\n```";
+        assert_eq!(extract_code(fenced, FormatId::PlantUml).as_deref(), Some("@startuml\nclass A\n@enduml"));
     }
 }

@@ -297,6 +297,7 @@ mod tests {
             ("d2", app_ipc::FormatId::D2),
             ("drawio", app_ipc::FormatId::Drawio),
             ("excalidraw", app_ipc::FormatId::Excalidraw),
+            ("plantuml", app_ipc::FormatId::PlantUml),
         ] {
             let d = doc_of(&json!({"id": "x", "format": raw}));
             assert_eq!(d.format, want, "{raw} 应解析成 {want:?}");

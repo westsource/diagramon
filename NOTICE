@@ -1880,3 +1880,37 @@ Developed at SunSoft, a Sun Microsystems, Inc. business.
 Permission to use, copy, modify, and distribute this
 software is freely granted, provided that this notice
 is preserved.
+
+================================================================================
+PlantUML (@plantuml/core)
+https://plantuml.com/
+https://github.com/plantuml/plantuml
+
+The unmodified official browser build of @plantuml/core (version 1.2026.10,
+plantuml.js sha256 c6664799aaa464319b5e1070a69850b93a7ea23ee41a23e920a8f2086e7da21c,
+viz-global.js sha256 fc6ca2de83dd4e3fca967d5214122777890a5cd1ab101115a1f716fc84e6dc5e)
+is bundled into the app as tools/plantuml/ (extracted by tools/fetch-plantuml.mjs).
+plantuml.js is the PlantUML engine compiled to JavaScript with TeaVM;
+viz-global.js embeds Graphviz compiled to WebAssembly (Viz.js lineage) for layout.
+Corresponding source code is available from the upstream repository above.
+MIT license applies from version 1.2026.6 onward; earlier versions were GPL-3.0
+and are deliberately not bundled (tools/fetch-plantuml.mjs enforces the floor).
+
+(C) Copyright 2009-2024, Arnaud Roques
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

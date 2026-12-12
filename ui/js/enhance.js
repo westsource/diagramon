@@ -21,7 +21,7 @@
   const state = DGM.state;
   const t = (k, v) => DGM.i18n.t(k, v);
 
-  const TEXT_OUT = { mermaid: true, dot: true, d2: true };
+  const TEXT_OUT = { mermaid: true, dot: true, d2: true, plantuml: true };
 
   let job = null; // { canceled, status }
 

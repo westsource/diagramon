@@ -24,6 +24,7 @@ fn fid(s: &str) -> Result<FormatId, String> {
         "d2" => Ok(FormatId::D2),
         "drawio" => Ok(FormatId::Drawio),
         "excalidraw" => Ok(FormatId::Excalidraw),
+        "plantuml" => Ok(FormatId::PlantUml),
         other => Err(format!("未知格式：{other}")),
     }
 }

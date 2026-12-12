@@ -13,6 +13,7 @@ pub fn issues(format: FormatId, body: &str) -> Vec<Issue> {
         FormatId::D2 => d2(body),
         FormatId::Drawio => xml(body),
         FormatId::Excalidraw => json(body),
+        FormatId::PlantUml => plantuml(body),
     };
     out.sort_by_key(|i| i.line);
     out
@@ -281,6 +282,61 @@ fn d2(body: &str) -> Vec<Issue> {
 
 /* ---------------- drawio（XML 文本） ---------------- */
 
+
+/// PlantUML：只报能确证的结构问题（@start/@end 配对、花括号平衡）。
+///
+/// 刻意不做更多：引擎对缺 @enduml 是宽容渲染（spike 实测，与桌面版一致），
+/// 这里报 warn 提示而非 error；真正的语法错误由前端渲染适配层给行号
+/// （`[From textarea (line N)]`），lint 不重复猜测。
+fn plantuml(body: &str) -> Vec<Issue> {
+    let mut out = Vec::new();
+    let mut start_line: Option<u32> = None;
+    let mut brace_stack: Vec<u32> = Vec::new();
+    for (idx, raw) in body.lines().enumerate() {
+        let line = idx as u32 + 1;
+        let text = raw.trim();
+        // 单引号注释（PlantUML 的 `'`）；引号内的花括号不算语法
+        let text = match text.find('\'') {
+            Some(at) => &text[..at],
+            None => text,
+        };
+        let lower = text.to_ascii_lowercase();
+        if lower.starts_with("@start") {
+            if start_line.is_some() {
+                out.push(err(line, "重复的 @start", "一份文档只有一个 @startuml … @enduml 块（多页用 newpage）"));
+            }
+            start_line = Some(line);
+            continue;
+        }
+        if lower.starts_with("@end") {
+            if start_line.is_none() {
+                out.push(err(line, "@end 没有配对的 @start", "块要从 @startuml 开始"));
+            }
+            start_line = None;
+            continue;
+        }
+        let mut in_string = false;
+        for c in text.chars() {
+            match c {
+                '"' => in_string = !in_string,
+                '{' if !in_string => brace_stack.push(line),
+                '}' if !in_string => {
+                    if brace_stack.pop().is_none() {
+                        out.push(err(line, "多余的 }", "没有与之配对的 {"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(at) = start_line {
+        out.push(warn(at, "缺少 @enduml", "引擎会宽容渲染，但补上 @enduml 才是完整块"));
+    }
+    for at in brace_stack {
+        out.push(err(at, "花括号没有闭合", "这一行的 { 少了配对的 }"));
+    }
+    out
+}
 fn xml(body: &str) -> Vec<Issue> {
     let mut out = Vec::new();
     if !body.contains("<mxfile") {
@@ -561,5 +617,30 @@ mod tests {
     fn json_warns_when_elements_missing() {
         let v = issues(FormatId::Excalidraw, "{ \"type\": \"excalidraw\" }");
         assert!(has_warn(&v, "缺少 elements"), "{v:?}");
+    }
+
+    #[test]
+    fn plantuml_accepts_class_and_sequence() {
+        let class = "@startuml\nclass 动物 {\n  +名字: String\n}\nclass 狗\n动物 <|-- 狗\n@enduml\n";
+        assert!(issues(FormatId::PlantUml, class).is_empty(), "合法类图不该报问题");
+        let seq = "@startuml\nA -> B: 你好\nB --> A: ok\n@enduml\n";
+        assert!(issues(FormatId::PlantUml, seq).is_empty(), "合法时序图不该报问题");
+    }
+
+    #[test]
+    fn plantuml_warns_missing_enduml_and_errors_stray_end() {
+        let v = issues(FormatId::PlantUml, "@startuml\nclass Foo\n");
+        assert!(has_warn(&v, "缺少 @enduml"), "{v:?}");
+        let v = issues(FormatId::PlantUml, "@enduml\n");
+        assert!(has_error(&v, "@end 没有配对"), "{v:?}");
+    }
+
+    #[test]
+    fn plantuml_brace_balance_ignores_quotes_and_comments() {
+        let v = issues(FormatId::PlantUml, "@startuml\nclass Foo {\n@enduml\n");
+        assert!(has_error(&v, "花括号没有闭合"), "{v:?}");
+        // 引号里的 { 与单引号注释里的 } 都不算语法
+        let ok = "@startuml\nnote \"含 { 的说明\"\n' 注释里的 }\nclass A\n@enduml\n";
+        assert!(issues(FormatId::PlantUml, ok).is_empty(), "引号/注释里的括号不该报：{:?}", issues(FormatId::PlantUml, ok));
     }
 }

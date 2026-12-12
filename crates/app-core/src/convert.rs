@@ -2291,6 +2291,9 @@ pub fn plan(from: app_ipc::FormatId, to: app_ipc::FormatId) -> Result<Plan, Stri
                 "由 Excalidraw 的 mermaid-to-excalidraw 解析（经画布承载页），结果落在新标签页",
             ),
             Mermaid => return Err(same()),
+            PlantUml => return Err(
+                "Mermaid → PlantUML 不做：PlantUML 图型众多，class/sequence 子集之外每个映射都要单独决定丢什么（后续单独立项）".into(),
+            ),
         },
         Dot => match to {
             // 实验方向：没有映射器，转换中心如实标出来
@@ -2304,6 +2307,7 @@ pub fn plan(from: app_ipc::FormatId, to: app_ipc::FormatId) -> Result<Plan, Stri
                 return Err("DOT 只能转 D2 或（实验性的）Mermaid：画布承载页没有 DOT 导入器".into())
             }
             Dot => return Err(same()),
+            PlantUml => return Err("DOT → PlantUML 不做：DOT 的通用图与 UML 语义没有通用映射".into()),
         },
         D2 => match to {
             Drawio => (
@@ -2319,18 +2323,29 @@ pub fn plan(from: app_ipc::FormatId, to: app_ipc::FormatId) -> Result<Plan, Stri
                 return Err("D2 → Excalidraw 不做：Excalidraw 只接 Mermaid；D2 的图形要进画布请转 drawio".into())
             }
             D2 => return Err(same()),
+            PlantUml => return Err("D2 → PlantUML 不做：D2 是通用图语言，UML 语义要逐特性决定怎么落".into()),
         },
         Drawio => match to {
-            Mermaid | Dot | D2 | Excalidraw => {
+            Mermaid | Dot | D2 | Excalidraw | PlantUml => {
                 return Err("drawio 不作为转换源：画布内容要转文本格式请先导出 XML".into())
             }
             Drawio => return Err(same()),
         },
         Excalidraw => match to {
-            Mermaid | Dot | D2 | Drawio => {
+            Mermaid | Dot | D2 | Drawio | PlantUml => {
                 return Err("Excalidraw 不作为转换源：场景 JSON 没有到文本图表的通用映射".into())
             }
             Excalidraw => return Err(same()),
+        },
+        PlantUml => match to {
+            Mermaid | Dot | D2 | Drawio | Excalidraw => {
+                return Err(
+                    "PlantUML 第一版不作为转换源：→ Mermaid 只有 class/sequence 子集可行，\
+                     每个图型都要单独决定丢什么（转换中心把它列为后续方向）"
+                        .into(),
+                )
+            }
+            PlantUml => return Err(same()),
         },
     };
     Ok(Plan { engine, reason: reason.to_string() })
@@ -2946,7 +2961,7 @@ mod tests {
     #[test]
     fn same_format_and_non_mermaid_sources_are_rejected_with_reasons() {
         use app_ipc::FormatId::*;
-        for id in [Mermaid, Dot, D2, Drawio, Excalidraw] {
+        for id in [Mermaid, Dot, D2, Drawio, Excalidraw, PlantUml] {
             let e = plan(id, id).unwrap_err();
             assert!(e.contains("相同"), "{id:?} → 自己应报「相同」：{e}");
         }
@@ -2957,6 +2972,9 @@ mod tests {
         assert!(e.contains("超集"), "反向转换要说清为什么不做的道理：{e}");
         assert!(plan(D2, Excalidraw).unwrap_err().contains("drawio"));
         assert!(plan(Dot, Drawio).unwrap_err().contains("没有 DOT 导入器"));
+        // PlantUML 第一版双向都不做，但必须**带理由**地拒（不是静默失败）
+        assert!(plan(PlantUml, Mermaid).unwrap_err().contains("class/sequence"));
+        assert!(plan(Mermaid, PlantUml).unwrap_err().contains("PlantUML"));
     }
 
     /* ---------------- Mermaid → D2 ---------------- */

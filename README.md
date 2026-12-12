@@ -2,8 +2,8 @@
 
 [中文文档](README.zh-CN.md)
 
-A **local-first** multi-format diagram editor: **Mermaid**, **Graphviz DOT**, **D2**, **drawio** and
-**Excalidraw** in one window — edit, live-preview and convert between them. The AI does not draw a
+A **local-first** multi-format diagram editor: **Mermaid**, **Graphviz DOT**, **D2**, **drawio**,
+**Excalidraw** and **PlantUML** in one window — edit, live-preview and convert between them. The AI does not draw a
 separate picture in another tab: it works on **the same source you are editing**, reads the diagram you
 have open, writes back code you can diff, roll back and review, and gets the failing line and column back
 to repair when a render breaks. Rendering, validation and conversion all run on your machine, and content
@@ -39,8 +39,8 @@ service names and internal hostnames simply cannot be handed over.
 
 ## How we solve them
 
-**1. What AI produces is source code, not a screenshot.** All five formats land on disk as text (`.mmd` /
-`.dot` / `.d2` / mxfile XML / scene JSON), so what the AI wrote can be diffed, rolled back, committed and
+**1. What AI produces is source code, not a screenshot.** All six formats land on disk as text (`.mmd` /
+`.dot` / `.d2` / `.puml` / mxfile XML / scene JSON), so what the AI wrote can be diffed, rolled back, committed and
 reviewed — the precondition for a human and an AI maintaining the same diagram.
 
 **2. The AI reads the diagram you are editing.** A document has exactly one chronological conversation,
@@ -66,7 +66,7 @@ endpoint you chose, with the payload shown before the first send; usage counts o
 actually reports. Want it to draw the way you do? Preferences go into long-term memory and only take effect
 once you confirm them. Colours do not come from the model either: it only tags "this is the main path /
 decision / data / external / failure", and the palette turns those tags into values — switching schemes never
-rewrites a character of your source. And to end up with something draggable, AI output can land in any of the five
+rewrites a character of your source. And to end up with something draggable, AI output can land in any of the six
 formats — drawio / Excalidraw are converted by the carrier page, so the result is an editable canvas, not a
 static picture.
 
@@ -91,8 +91,8 @@ static picture.
 ## Features
 
 ### Editing
-- **Five formats, many tabs** — `Mermaid` (`.mmd` / `.mermaid`), `Graphviz DOT` (`.dot` / `.gv`), `D2`
-  (`.d2`), `drawio` (`.drawio`) and `Excalidraw` (`.excalidraw`) side by side; overflowing tabs scroll into
+- **Six formats, many tabs** — `Mermaid` (`.mmd` / `.mermaid`), `Graphviz DOT` (`.dot` / `.gv`), `D2`
+  (`.d2`), `drawio` (`.drawio`), `Excalidraw` (`.excalidraw`) and `PlantUML` (`.puml` / `.plantuml` / `.iuml`) side by side; overflowing tabs scroll into
   view, respond to the wheel and fade at both ends, and `Ctrl+Tab` / `Ctrl+PgUp` cycle through them
 - **Swimlanes** — Mermaid 12's `swimlane-beta` header works as-is: each top-level `subgraph` is a lane and
   nodes/edges keep flowchart syntax. Swimlane diagrams use the fixed `swimlane` layout (no top-bar layout
@@ -268,8 +268,8 @@ compositors lack the screencopy protocol); X11 is unaffected.
 - **Language / framework**: Rust (edition 2021) + Tauri 2, running in the system WebView (WebView2 on
   Windows, WKWebView on macOS, WebKitGTK on Linux)
 - **Front end**: no framework, no build chain, no CDN; the editor is a bundled CodeMirror 6
-- **Rendering**: Mermaid (packaged JS) · Graphviz (WASM) · D2 (official wasm build) · drawio (pruned
-  runtime) · Excalidraw (locally bundled) — all shipped in the installer and run locally
+- **Rendering**: Mermaid (packaged JS) · Graphviz (WASM) · D2 (official wasm build) · PlantUML (official
+  TeaVM JS build + Graphviz WASM layout) · drawio (pruned runtime) · Excalidraw (locally bundled) — all shipped in the installer and run locally
 - **AI**: `reqwest` + SSE streaming in Rust; credentials in DPAPI (Windows), Keychain (macOS) or the
   Secret Service keyring (Linux)
 - **Packaging**: NSIS installer (Windows), universal dmg (macOS) and AppImage / deb (Linux), with the

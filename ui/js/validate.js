@@ -1,8 +1,8 @@
 /* 统一校验层：给「AI 增强转换」一个**格式无关**的判定入口。
  *
- * 为什么单独一层：回灌（失败回喂模型）要判断"这一版到底行不行"，而五种格式的判据
- * 完全不同 —— Mermaid/DOT 有引擎级 parse、D2 有 wasm 编译、drawio/Excalidraw 是
- * XML/JSON 结构。上层（重试状态机）不该知道这些差异。
+ * 为什么单独一层：回灌（失败回喂模型）要判断"这一版到底行不行"，而六种格式的判据
+ * 完全不同 —— Mermaid/DOT 有引擎级 parse、D2 有 wasm 编译、PlantUML 渲染即校验
+ * （错误图抽行号）、drawio/Excalidraw 是 XML/JSON 结构。上层（重试状态机）不该知道这些差异。
  *
  * 契约（上层只认这三样）：
  *   { ok: boolean, issues: [{line, column, text, fingerprint}], degraded: boolean }
@@ -105,6 +105,31 @@
     }
   }
 
+  /** PlantUML：页内渲染即校验（引擎没有独立的 parse 入口；错误图会被适配层抽成结构化错误）。 */
+  async function plantumlFormat(body) {
+    if (!DGM.plantuml || !DGM.plantuml.renderSvg) return { ok: true, issues: [], degraded: true };
+    try {
+      await DGM.plantuml.renderSvg(body);
+      return { ok: true, issues: [], degraded: false };
+    } catch (err) {
+      const raw = err && err.message ? err.message : err;
+      const d = DGM.plantuml.describeError ? DGM.plantuml.describeError(raw) : null;
+      if (!d || !d.line) {
+        // 渲染失败但拿不到行号：确实坏了但定位不了，仍判失败，回灌时模型能拿到原文。
+        return {
+          ok: false,
+          issues: normalise([{ line: null, column: null, message: String(d ? d.text : raw) }]),
+          degraded: false,
+        };
+      }
+      return {
+        ok: false,
+        issues: normalise([{ line: d.line, column: d.col, message: d.text }]),
+        degraded: false,
+      };
+    }
+  }
+
   /** drawio：XML 必须可解析，且要有 mxGraphModel（否则承载页会白屏）。 */
   function drawioFormat(body) {
     if (typeof DOMParser === "undefined") return { ok: true, issues: [], degraded: true };
@@ -154,7 +179,7 @@
     return { ok: true, issues: [], degraded: false };
   }
 
-  /** 统一入口。`format` 是格式 id（mermaid/dot/d2/drawio/excalidraw）。 */
+  /** 统一入口。`format` 是格式 id（mermaid/dot/d2/drawio/excalidraw/plantuml）。 */
   async function run(format, body, opts) {
     const fmt = String(format || "");
     const text = String(body == null ? "" : body);
@@ -171,6 +196,8 @@
         return engineFormat(fmt, text, opts && opts.layout);
       case "d2":
         return d2Format(text, opts && opts.layout);
+      case "plantuml":
+        return plantumlFormat(text);
       case "drawio":
         return drawioFormat(text);
       case "excalidraw":

@@ -64,12 +64,13 @@
   --chat-me-ava: var(--accent-soft);
   --chat-bot: #ffffff;
 
-  /* 五种格式各自的标识色（低饱和，用于标签页圆点/徽章/转换卡） */
+  /* 六种格式各自的标识色（低饱和，用于标签页圆点/徽章/转换卡） */
   --fmt-mermaid: #3d7d72;
   --fmt-dot: #a07f36;
   --fmt-d2: #8a5f8f;
   --fmt-drawio: #4a7196;
   --fmt-excalidraw: #8a6f9e;
+  --fmt-plantuml: #a05a5a;
 
   /* 代码高亮（淡雅，不用高饱和） */
   --code-key: #7d5fa0;
@@ -132,6 +133,7 @@ html[data-theme="dark"] {
   --fmt-d2: #c79ac7;
   --fmt-drawio: #7ea6cc;
   --fmt-excalidraw: #b39ac9;
+  --fmt-plantuml: #cc8f8f;
 
   --code-key: #b39ddb;
   --code-str: #8dc79a;
@@ -460,6 +462,7 @@ html[data-platform="macos"] .titlebar { padding-left: 80px; }
 .chip.d2 { color: var(--fmt-d2); background: color-mix(in srgb, var(--fmt-d2) 12%, transparent); border-color: color-mix(in srgb, var(--fmt-d2) 28%, transparent); }
 .chip.drawio { color: var(--fmt-drawio); background: color-mix(in srgb, var(--fmt-drawio) 12%, transparent); border-color: color-mix(in srgb, var(--fmt-drawio) 28%, transparent); }
 .chip.excalidraw { color: var(--fmt-excalidraw); background: color-mix(in srgb, var(--fmt-excalidraw) 12%, transparent); border-color: color-mix(in srgb, var(--fmt-excalidraw) 28%, transparent); }
+.chip.plantuml { color: var(--fmt-plantuml); background: color-mix(in srgb, var(--fmt-plantuml) 12%, transparent); border-color: color-mix(in srgb, var(--fmt-plantuml) 28%, transparent); }
 
 /* 大纲视图 */
 .outline-row { display: flex; align-items: center; gap: 7px; width: 100%; padding: 4px 8px; font-size: var(--fs-sm); color: var(--ink-2); border-radius: var(--radius-sm); text-align: left; }

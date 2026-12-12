@@ -401,6 +401,7 @@ fn format_of_lang(lang: &str) -> Option<FormatId> {
         "d2" => Some(FormatId::D2),
         "xml" | "drawio" => Some(FormatId::Drawio),
         "json" | "excalidraw" => Some(FormatId::Excalidraw),
+        "puml" | "plantuml" | "iuml" => Some(FormatId::PlantUml),
         _ => None,
     }
 }

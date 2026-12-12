@@ -9,7 +9,7 @@
 //!   3. **冲突判定**：开着、且本地有未保存改动 ⇒ `conflicts`，界面必须问用户；
 //!      开着但干净 ⇒ 直接让界面重新载入。
 //!
-//! 只关心本应用能打开的文件（`.mmd/.mermaid/.dot/.gv/.drawio/.excalidraw`），
+//! 只关心本应用能打开的文件（`.mmd/.mermaid/.dot/.gv/.d2/.drawio/.excalidraw/.puml/.plantuml/.iuml`），
 //! 目录只报创建/删除（Windows 上目录的 modified 事件极其频繁，推了就是噪音）。
 
 use std::collections::BTreeMap;

@@ -20,7 +20,8 @@ pub fn format_body(format: FormatId, body: &str) -> FormatOutcome {
         FormatId::Mermaid => mermaid(body),
         FormatId::Dot => dot(body),
         FormatId::D2 => d2(body),
-        FormatId::Drawio | FormatId::Excalidraw => body.to_string(),
+        // PlantUML 的缩进/空白在部分语法里是内容（salt / mindmap / WBS），第一版不重排
+        FormatId::Drawio | FormatId::Excalidraw | FormatId::PlantUml => body.to_string(),
     };
     FormatOutcome { changed: out != body, body: out }
 }

@@ -323,6 +323,12 @@ window.DGM = window.DGM || {};
       setTimeout(() => DGM.d2.warmup(), 3000);
     }
 
+    // PlantUML 引擎预热：与 D2 同一套按需约定（最近开过 .puml/.plantuml/.iuml 才预）。
+    // spike 实测冷启动 ~0.7–0.9s，比 D2 轻得多，但同样不该给不用它的用户白背内存。
+    if (recentList.some((r) => r && r.format === "plantuml") && DGM.plantuml) {
+      setTimeout(() => DGM.plantuml.warmup(), 3000);
+    }
+
     // Mermaid ELK 离线包预热：3.11.3 起 `elk` 是 Mermaid 的**默认布局**，每次开 Mermaid 都要用，
     // 所以启动 3 秒后就后台加载（2.4MB ESM，实测加载约 0.5s、JS 堆 +7.7MB —— 一次性且常驻）。
     // 失败必须静默：资产缺失 / 离线守卫拦下都不该在启动时弹错（渲染时另有兜底）。
@@ -466,8 +472,8 @@ window.DGM = window.DGM || {};
         // 顺序即 UI 顺序（`crates/app-core/src/format.rs` 的 registry）：
         // 2026-11-04 起 Mermaid 排第一（新建时最常选它）；新建对话框 / 转换下拉 /
         // 转换能力一览都吃这个顺序，所以这里钉的是**产品决定**，不是实现细节。
-        "注册表五种格式（顺序即 UI 顺序，Mermaid 第一）",
-        info && info.formats && info.formats.length === 5 && info.formats.map((f) => f.id).join(",") === "mermaid,drawio,excalidraw,dot,d2",
+        "注册表六种格式（顺序即 UI 顺序，Mermaid 第一）",
+        info && info.formats && info.formats.length === 6 && info.formats.map((f) => f.id).join(",") === "mermaid,drawio,excalidraw,dot,d2,plantuml",
         info && info.formats && info.formats.map((f) => f.id).join(","),
       );
       ok(
@@ -1103,6 +1109,36 @@ window.DGM = window.DGM || {};
         mxRes && mxRes.err ? mxRes.err : mxXml.length + " 字节",
       );
       ok("D2 → mxfile 附保真度说明", !!(mxRes && mxRes.notes && mxRes.notes.length), ((mxRes && mxRes.notes) || []).join(" / "));
+
+      // ── PlantUML（第 6 种格式）──
+      //
+      // 与 D2 同一理由：引擎走 `/plantuml/plantuml.js` 自定义协议挂载点，
+      // headless Chrome 通过不代表 WebView2 下也通过（挂载点没接上就是 404）。
+      ok("协议能供出 PlantUML 运行时 /plantuml/plantuml.js", await headOk("/plantuml/plantuml.js"));
+      ok("协议能供出 Graphviz WASM /plantuml/viz-global.js", await headOk("/plantuml/viz-global.js"));
+
+      const pumldoc = await invoke("doc_new", { format: "plantuml" });
+      if (st && st.activateDoc) await st.activateDoc(pumldoc.id);
+      await invoke("doc_activate", { id: pumldoc.id });
+      try {
+        await Promise.race([DGM.preview.render(), new Promise((r) => setTimeout(r, 45000))]);
+      } catch (e) {
+        /* 渲染失败由下面的断言如实报出来 */
+      }
+      const pumlsvg = document.querySelectorAll("#canvas-stage svg").length;
+      ok("PlantUML 文档能在真机渲染出 SVG", pumlsvg > 0, `${pumlsvg} 个 svg`);
+
+      // 错误图不上舞台：坏源码必须走结构化错误（行号来自 [From textarea (line N)]）
+      let pumlErr = null;
+      try {
+        await DGM.plantuml.renderSvg("@startuml\ntotallyBogusKeyword Foo Bar\n@enduml");
+      } catch (e) {
+        pumlErr = DGM.plantuml.describeError((e && e.message) || String(e));
+      }
+      ok("PlantUML 语法错误抽成结构化行号（不是错误图冒充成功）", !!pumlErr && pumlErr.line === 2, pumlErr ? `line ${pumlErr.line}` : "没抛错");
+
+      const pumlValidate = await DGM.validate.run("plantuml", "@startuml\nA -> B: 你好\n@enduml");
+      ok("PlantUML 校验层对合法源码判通过（非 degraded）", pumlValidate.ok === true && pumlValidate.degraded === false, JSON.stringify(pumlValidate).slice(0, 80));
 
       // ── 源码格式化（Rust `formatter.rs`）：命令契约 + 界面路径 ──
       {

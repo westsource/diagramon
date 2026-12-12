@@ -434,7 +434,9 @@ window.DGM = window.DGM || {};
     const looks = fmt.looks || [];
     const layouts = swimlane || mindmap || architecture ? [] : fmt.layouts || [];
     // 画布型（drawio / Excalidraw）没有外观/布局，但**有配色**：原色与色系存在文件里。
-    const canPalette = (state.isTextDoc(d) || d.format === "drawio" || d.format === "excalidraw")
+    // PlantUML 第一版不做配色（Rust palette 恒 no-op）：不放配色按钮，免得点了"已应用 0 处"
+    // 或白烧一次 AI 配色调用。
+    const canPalette = ((state.isTextDoc(d) && d.format !== "plantuml") || d.format === "drawio" || d.format === "excalidraw")
       && (state.palettes || []).length > 0;
     // 统一字号只对文本渲染格式有意义；画布型逐元素设字号，顶栏不放这颗按钮。
     const canFont = state.isTextDoc(d);
@@ -1027,6 +1029,8 @@ window.DGM = window.DGM || {};
         svgText = await renderDot(paintBody, d.layout || "dot", d);
       } else if (d.format === "d2") {
         svgText = await renderD2(paintBody, d.layout || "dagre", d);
+      } else if (d.format === "plantuml") {
+        svgText = await renderPlantUml(paintBody, d);
       } else {
         throw new Error(t("preview.noRender", { msg: d.format }));
       }
@@ -1036,13 +1040,17 @@ window.DGM = window.DGM || {};
       if (DGM.editor && DGM.editor.clearError) DGM.editor.clearError();
     } catch (err) {
       if (mine !== renderToken) return;
-      // D2 抛的是 JSON 数组串（行列号在 errmsg 里），通用解析认不出来，先单独试一次；
+      // D2 / PlantUML 抛的是 JSON 数组串（行列号在 text/errmsg 里），通用解析认不出来，先单独试一次；
       // mermaid 优先读错误对象上的结构化行列（hash.loc / hash.line），比正则扫文本可靠。
-      const d2err = d.format === "d2" ? DGM.d2.describeError(err && err.message ? err.message : err) : null;
+      const rawMsg = err && err.message ? err.message : err;
+      const structured =
+        d.format === "d2" && DGM.d2 ? DGM.d2.describeError(rawMsg)
+        : d.format === "plantuml" && DGM.plantuml ? DGM.plantuml.describeError(rawMsg)
+        : null;
       const described =
-        d2err ? describeD2(d2err)
+        structured ? describeD2(structured)
         : d.format === "mermaid" ? describeMermaid(err)
-        : describeError(err && err.message ? err.message : err);
+        : describeError(rawMsg);
       errorBox(described.text, described.line ? { line: described.line, col: described.col || 1 } : null);
       toolsVisible(false);
       if (DGM.status) DGM.status(described.text, "err");
@@ -1316,6 +1324,40 @@ window.DGM = window.DGM || {};
     return DGM.d2.renderSvg(fs ? d2WithFontSize(body, fs) : body, engine);
   }
 
+  /**
+   * PlantUML：页内渲染（`DGM.plantuml` 管单例与懒加载，这里只管加载态与产物）。
+   *
+   * spike 实测冷启动 ~0.7–0.9s（TeaVM JS + Graphviz WASM 初始化），热态 ~20ms。
+   * 错误图不挂舞台：DGM.plantuml 把 `[From textarea (line N)]` 抽成结构化错误抛出，
+   * 走上面与 D2 相同的 describeError 管线。
+   *
+   * 统一字号：PlantUML 的 skinparam 是**后写的覆盖先写的**，注入默认值会把用户
+   * 手写的字号盖掉 —— 所以源码里已有 defaultFontSize 时整体让位（同 SRC_FONT_RE 哲学）。
+   * 注入点在 @startuml 之后（错误行号因此 +1，见下方偏移修正）。
+   */
+  async function renderPlantUml(body, d) {
+    if (!DGM.plantuml) throw new Error(t("preview.plantuml.unavailable", { msg: t("preview.plantuml.notLoaded") }));
+    if (!DGM.plantuml.isReady()) {
+      showLoading();
+      setSub(t("preview.plantuml.init"));
+    }
+    const fs = diagramFontSize(d);
+    const inject = fs && !/skinparam\s+defaultFontSize/i.test(body) && /@startuml/i.test(body);
+    const paint = inject ? body.replace(/@startuml[^\n]*\n/i, (m) => `${m}skinparam defaultFontSize ${fs}\n`) : body;
+    try {
+      return await DGM.plantuml.renderSvg(paint);
+    } catch (err) {
+      // 注入行让错误行号整体 +1：还原到用户源码的真实行
+      if (inject && DGM.plantuml.describeError) {
+        const e = DGM.plantuml.describeError(err && err.message ? err.message : err);
+        if (e && e.line > 1) {
+          throw new Error(JSON.stringify([{ line: e.line - 1, col: e.col, text: e.text }]));
+        }
+      }
+      throw err;
+    }
+  }
+
   /** D2 的解析结果 → 与其它格式同一套报错面板文案（行号在前，用户能直接对到源码）。 */
   function describeD2(e) {
     if (!e.line) return { line: 0, text: e.text };
@@ -1441,6 +1483,9 @@ window.DGM = window.DGM || {};
     setPannable(true);
     toolsVisible(true);
     if (d.format === "dot") setSub(t("preview.dot.layout", { layout: d.layout || "dot" }));
+    // PlantUML 没有外部布局开关（引擎选择是源码内 pragma）——副标题保留引擎初始化文案，
+    // 不被 mountSvg 开头的 remoteOff 覆盖成空白（与泳道/脑图同一理由：别让人以为控件丢了）。
+    if (d.format === "plantuml") setSub(t("preview.plantuml.sub"));
     // 泳道图的布局是固定的（`swimlane`），顶栏没有布局按钮 —— 用副标题说明它是什么，
     // 别让人以为"布局控件丢了"。
     if (d.format === "mermaid" && state.isSwimlaneDoc(d)) setSub(t("preview.swimlane"));
@@ -1918,7 +1963,7 @@ window.DGM = window.DGM || {};
         case "dot":
           return body.split("\n").length + 1 > ENGINE_LINT_MAX_LINES ? [] : dotLintIssues(body, (d.layout) || "dot");
         default:
-          return []; // D2/drawio/excalidraw 不属 C3 范围
+          return []; // D2/PlantUML/drawio/excalidraw 不属 C3 范围（渲染错误另走 markError 管线）
       }
     },
   };

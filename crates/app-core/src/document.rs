@@ -69,15 +69,18 @@ fn read_capped(path: &Path) -> std::io::Result<String> {
 
 /// 从路径推断格式与显示名。
 ///
-/// 未知扩展名**回退 Mermaid** 且不报错 —— 与旧客户端行为一致：
-/// 用户拿 .txt 里塞的 mermaid 来打开，也应该能看到图。
+/// **内容确证优先于扩展名**（自动选择渲染引擎）：`.txt` 里塞的 `@startuml` 按 PlantUML 开，
+/// `.mmd` 里其实是 mxfile 也按 drawio 开 —— 扩展名只是认不出内容时的兜底。
+/// 内容认不出（`format::sniff` 返回 None）时回退扩展名；未知扩展名再回退 Mermaid
+/// 且不报错 —— 与旧客户端行为一致：用户拿 .txt 里塞的 mermaid 来打开，也应该能看到图。
 pub fn from_path(id: String, path: &Path) -> std::io::Result<Doc> {
     let body = read_capped(path)?;
-    let format = path
+    let by_ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(FormatId::from_ext)
         .unwrap_or(FormatId::Mermaid);
+    let format = crate::format::sniff(&body).unwrap_or(by_ext);
     Ok(Doc {
         id,
         path: Some(path.to_string_lossy().replace('\\', "/")),
@@ -184,6 +187,22 @@ mod tests {
         let p = temp_file("weird.txt", "flowchart TD\n A-->B\n");
         let d = from_path("d2".into(), &p).unwrap();
         assert_eq!(d.format, FormatId::Mermaid);
+    }
+
+    /// 内容确证优先于扩展名：.txt 里的 PlantUML 按 PlantUML 开（自动选择引擎）。
+    #[test]
+    fn confirmed_content_overrides_extension() {
+        let p = temp_file("notes.txt", "@startuml\nA -> B: hi\n@enduml\n");
+        let d = from_path("sn1".into(), &p).unwrap();
+        assert_eq!(d.format, FormatId::PlantUml);
+        assert_eq!(d.view_mode, crate::format::default_view_mode(FormatId::PlantUml));
+        // .mmd 里其实是 mxfile：按 drawio 开（画布型，仅预览）
+        let p = temp_file("fake.mmd", "<?xml version=\"1.0\"?>\n<mxfile><diagram/></mxfile>\n");
+        let d = from_path("sn2".into(), &p).unwrap();
+        assert_eq!(d.format, FormatId::Drawio);
+        // 内容认不出时保留扩展名判断：.d2 里的普通箭头文本仍是 D2
+        let p = temp_file("plain.d2", "a -> b\n");
+        assert_eq!(from_path("sn3".into(), &p).unwrap().format, FormatId::D2);
     }
 
     #[test]

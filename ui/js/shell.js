@@ -342,6 +342,7 @@ window.DGM = window.DGM || {};
     { label: "mi.mermaidDocs", url: "https://mermaid.js.org/intro/" },
     { label: "mi.dotDocs", url: "https://graphviz.org/doc/info/lang.html" },
     { label: "mi.d2Docs", url: "https://d2lang.com/tour/intro" },
+    { label: "mi.plantumlDocs", url: "https://plantuml.com/zh/" },
   ];
   /** 官网首页（帮助菜单底部那一条；关于窗口里的「官方主页」是同一地址）。 */
   const SITE_HOME = "https://www.diagramon.com";
@@ -1165,7 +1166,7 @@ window.DGM = window.DGM || {};
 
   async function openFile() {
     let paths = await ipc.dialog.pickPaths({
-      filters: [{ name: "Diagram", extensions: ["mmd", "mermaid", "dot", "gv", "d2", "drawio", "excalidraw"] }],
+      filters: [{ name: "Diagram", extensions: ["mmd", "mermaid", "dot", "gv", "d2", "drawio", "excalidraw", "puml", "plantuml", "iuml"] }],
     });
     if (!paths.length && ipc.isMock) {
       // mock：没有真实文件对话框，用示例路径演示「打开 → 落进会话」这条链路
