@@ -1451,9 +1451,70 @@ function printHelp() {
 // ── 主流程 ────────────────────────────────────────────────────────────────
 const IMPL = { preflight, prepack, build, linux: linuxStep, macos: macosStep, portable: portableStep, manifest, tag, branches, push, publish, verify };
 
+/** 用清单里的 Windows 签名验证一份**下载下来的**安装包（minisign，与 assertSignature 同一套数学）。
+ *  返回 true/false；不 die —— 调用方决定怎么处理。 */
+function minisignVerifyData(data, sigB64) {
+  try {
+    const confText = Buffer.from(conf().plugins.updater.pubkey || "", "base64").toString("latin1");
+    const pkLine = confText.split(/\r?\n/).filter(Boolean)[1];
+    if (!pkLine) return false;
+    const pk = Buffer.from(pkLine, "base64");
+    const sigText = Buffer.from(String(sigB64 || "").trim(), "base64").toString("utf8");
+    const sigLine = sigText.split(/\r?\n/).filter(Boolean)[1];
+    const sig = Buffer.from(sigLine || "", "base64");
+    if (sig.length !== 74) return false;
+    if (!sig.subarray(2, 10).equals(pk.subarray(2, 10))) return false;
+    const alg = sig.subarray(0, 2).toString("latin1");
+    const msg = alg === "ED" ? createHash("blake2b512").update(data).digest() : data;
+    const der = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), pk.subarray(10, 42)]);
+    const key = createPublicKey({ key: der, format: "der", type: "spki" });
+    return verifySignature(null, msg, key, sig.subarray(10, 74));
+  } catch {
+    return false;
+  }
+}
+
+/** notes-only 的上传前闸门（fail-closed）：下载两端实际在架的安装包，用清单签名验证。
+ *  任何一端下载失败或验签失败都 die —— 宁可不上，也不把错位清单发出去。 */
+async function assertManifestMatchesRemoteInstallers(m) {
+  const winSig = m.platforms?.["windows-x86_64"]?.signature;
+  if (!winSig) die("清单缺 windows-x86_64 签名 —— 无法验签");
+  const targets = [
+    { label: "GitHub", url: `https://github.com/${CFG.repo}/releases/download/${TAG}/${basename(setupExe())}`, proxy: CFG.ghProxy },
+    { label: "Gitee", url: cnSetupUrl(), proxy: null },
+  ];
+  for (const t of targets) {
+    const dest = join(TMP_DIR, `notes-precheck-${t.label}`);
+    const args = ["-sSL", "--max-time", String(UPLOAD_TIMEOUT_S), "-o", dest];
+    if (t.proxy) args.push("--proxy", t.proxy);
+    args.push(t.url);
+    log(`  ▸ 下载 ${t.label} 在架安装包验签（${basename(setupExe())}）…`);
+    const r = capture("curl", args);
+    if (r.code !== 0 || !existsSync(dest)) {
+      rmSync(dest, { force: true });
+      die(`下载 ${t.label} 在架安装包失败（curl 退出码 ${r.code}）—— fail-closed，拒绝上传清单。`
+        + `\n  URL：${t.url}\n  网络问题就修好网络重跑；绝不带着未验签的清单上线。`);
+    }
+    let ok = false;
+    try { ok = minisignVerifyData(readFileSync(dest), winSig); } finally { rmSync(dest, { force: true }); }
+    if (!ok) {
+      die(`${t.label} 在架安装包**无法被清单里的 Windows 签名验证** —— 本地 .sig 与线上安装包不是同一构建。`
+        + `\n  这正是 2026-12-15 事故的形态（误跑的流水线重建了本地产物）。`
+        + `\n  修法：从 ${t.label} 下载在架安装包与 .sig 覆盖本地 target/release/bundle/nsis/，再 --only=manifest 重生清单。`);
+    }
+    log(`  ✓ ${t.label} 在架安装包可被清单签名验证`);
+  }
+}
+
 /** 只重发更新清单（latest.json + latest-cn.json）：notes 文案改了、但安装包与签名都没变时用。
  *  不重建产物、不动 tag/分支/Release 正文/发布状态 —— 只换两端清单附件并回读校验。
- *  前提：本地 latest.json 已按新 notes 重新生成（--only=manifest），且签名与远端安装包一致。 */
+ *  前提：本地 latest.json 已按新 notes 重新生成（--only=manifest），且签名与远端安装包一致。
+ *
+ *  **上传前强制验签（2026-12-15 事故后加的闸门，fail-closed）**：下载两端**实际在架**的安装包，
+ *  用清单里的 Windows 签名做 minisign 验证。事故根因：误跑的流水线重建了本地 exe/.sig，
+ *  manifest 步读到新构建的签名重发清单，而线上安装包还是旧构建 —— 客户端验签必失败。
+ *  本地文件自洽（exe vs .sig）拦不住这种"本地新、线上旧"的错位，必须拿线上本体来验。
+ *  下载失败 / 验签失败一律 die，绝不带着可能错位的清单上线。 */
 async function notesOnly() {
   step("notes-only · 重发更新清单（latest.json + latest-cn.json）");
   if (!existsSync(manifestFile())) die(`缺 ${manifestFile()} —— 先跑 --only=manifest 重新生成`);
@@ -1462,7 +1523,9 @@ async function notesOnly() {
   const sig = readFileSync(sigFile(), "utf8").trim();
   if (m.platforms?.["windows-x86_64"]?.signature !== sig) die("latest.json 的 Windows 签名与本地 .sig 不一致 —— 先重新生成");
   log(`  notes：${m.notes}`);
-  if (opts.dryRun) { log("  （--dry-run：不上传）"); return; }
+  if (opts.dryRun) { log("  （--dry-run：不上传、不下载验签）"); return; }
+  // ── 上传前强制验签：清单签名必须能验证两端实际在架的安装包 ──
+  await assertManifestMatchesRemoteInstallers(m);
   // GitHub
   const cur = curlJson({ url: `https://api.github.com/repos/${CFG.repo}/releases/tags/${TAG}`, token: ghToken(), proxy: CFG.ghProxy, expect: [200, 404] });
   const id = cur.json?.id;
