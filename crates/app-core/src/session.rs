@@ -140,20 +140,25 @@ impl Session {
         if let Some(n) = id.rsplit('-').next().and_then(|s| s.parse::<u32>().ok()) {
             self.untitled_seq = self.untitled_seq.max(n);
         }
+        let body = document::normalize_newlines(body);
+        // 配色块随正文进草稿，但 `Doc.scheme` 不在 `Draft` 里：不从这里认回来，
+        // 重启后未保存文档顶栏会显示「配色 · 无」、源码窗格色块也退回默认色系
+        // （预览仍照正文块渲染，于是像"配色没生效"）。块即真源。
+        let scheme = crate::palette::block_palette(&body, format);
         let doc = Doc {
             id,
             path: None,
             kind: DocKind::Draft,
             name,
             format,
-            body: document::normalize_newlines(body),
+            body,
             dirty: true,
             view_mode: format::default_view_mode(format),
             caret_line: 1,
             caret_col: 1,
             layout: document::default_layout(format),
             look: None,
-            scheme: None,
+            scheme,
             font_size: None,
         };
         let id = doc.id.clone();
@@ -548,6 +553,14 @@ mod tests {
         assert_eq!(d.body, "flowchart TD\n    A-->B\n", "换行要归一");
         assert_eq!(s.payload().active.as_deref(), Some("untitled-7"));
         assert_eq!(s.dirty_count(), 1);
+    }
+
+    #[test]
+    fn adopted_draft_restores_the_palette_from_its_body_block() {
+        let body = "flowchart TD\n    A-->B\n%% dgm-palette:begin id=lotus（Diagramon 自动配色 · 藕紫 · 亮色）\n%% dgm-palette:end\n";
+        let mut s = Session::default();
+        let d = s.adopt_draft("untitled-8".into(), "未命名-8.mmd".into(), FormatId::Mermaid, body.into());
+        assert_eq!(d.scheme.as_deref(), Some("lotus"), "恢复草稿要认回正文块里的色系");
     }
 
     #[test]

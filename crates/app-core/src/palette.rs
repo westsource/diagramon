@@ -732,8 +732,10 @@ pub fn annotate(body: &str, format: FormatId, dark: bool) -> Vec<PaletteLine> {
         &order,
     );
     let groups = group_count.max(1);
-    // 与 `apply` 同源：文档里已有我们那块就按块里的色系，没有就按建议色系
-    let auto = block_palette(&base, format)
+    // 与 `apply` 同源：文档里已有我们那块就按块里的色系，没有就按建议色系。
+    // 块要从**原始正文**里认：`base` 是剥掉块之后的文本，对它调 block_palette 永远
+    // 拿到 None，源码窗格的行首色块就会一直画成建议色/松绿（选了别的色系也不变）。
+    let auto = block_palette(body, format)
         .or_else(|| suggest(&base, format).map(|(id, _)| id.to_string()))
         .unwrap_or_else(|| "pine".to_string());
     let seed = find(&auto).unwrap_or_else(|| find("pine").expect("pine 一定存在"));
@@ -3330,6 +3332,26 @@ mod tests {
         let dark = annotate(body, FormatId::Mermaid, true);
         let dark_fill = dark.iter().flat_map(|l| l.nodes.iter()).find(|n| n.id == "A1").and_then(|n| n.fill.clone());
         assert_ne!(fill_of("A1"), dark_fill);
+    }
+
+    /// 源码窗格的标注色块必须跟**文档块里的色系**走，不能用建议色/默认松绿兜底。
+    /// 曾经这里把剥过块的 `base` 传给 `block_palette`，永远得到 None —— 选了藕紫
+    /// 行首色块还是松绿，看起来像"配色没生效"。
+    #[test]
+    fn annotate_follows_the_palette_baked_in_the_block() {
+        let base = "flowchart TD\n    A[甲]:::lvl-main --> B[乙]:::lvl-main\n";
+        let painted = apply(base, FormatId::Mermaid, "lotus", false, true, PaletteMode::All).unwrap();
+        assert!(painted.body.contains("id=lotus"), "{}", painted.body);
+        let lines = annotate(&painted.body, FormatId::Mermaid, false);
+        let node = lines
+            .iter()
+            .flat_map(|l| l.nodes.iter())
+            .find(|n| n.id == "A")
+            .expect("A 应该有色块");
+        let (lotus_fill, _, _) = swatch(find("lotus").unwrap(), "main", false);
+        let (pine_fill, _, _) = swatch(find("pine").unwrap(), "main", false);
+        assert_ne!(lotus_fill, pine_fill);
+        assert_eq!(node.fill.as_deref(), Some(lotus_fill.as_str()), "标注色块必须用块里的色系");
     }
 
     #[test]

@@ -1235,9 +1235,12 @@ window.DGM = window.DGM || {};
     // 「设置 → 默认配色」只作用于**新建文档**：选一次就把块写进新正文，
     // 之后再打开任何文件都不会凭空上色（打开文件不变脏）。
     const def = (state.settings && state.settings.diagram_palette) || "";
-    if (def && doc && doc.id && state.isTextDoc(state.doc(doc.id) || doc) && DGM.preview && DGM.preview.applyScheme) {
+    const made = doc && doc.id ? state.doc(doc.id) || doc : null;
+    // PlantUML 第一版不参与配色（Rust 侧 no-op、预览不提供配色入口）：
+    // 不能给它记上一个永远没有颜色块的 scheme，否则像"配色失效"。
+    if (def && made && state.isTextDoc(made) && made.format !== "plantuml" && DGM.preview && DGM.preview.applyScheme) {
       try {
-        await DGM.preview.applyScheme(state.doc(doc.id) || doc, def, "only_uncolored");
+        await DGM.preview.applyScheme(made, def, "only_uncolored");
       } catch (e) {
         /* 展开失败（如引擎缺失）不该挡住新建 */
       }
