@@ -63,6 +63,18 @@ fn handle(req: &serde_json::Value) -> Result<String, String> {
             let f = fmt()?;
             Ok(format!("{{\"body\":{}}}", ser(&app_core::format::default_body(f))?))
         }
+        // 打开文件时按内容确证格式（桌面端 `document::from_path` 同源）；
+        // 认不出回 null，由调用方回退扩展名，绝不猜。
+        "sniff" => {
+            let f = app_core::format::sniff(body());
+            Ok(format!(
+                "{{\"format\":{}}}",
+                match f {
+                    Some(f) => ser(&f.as_str())?,
+                    None => "null".to_string(),
+                }
+            ))
+        }
         "convert_targets" => {
             let f = fmt()?;
             Ok(format!("{{\"targets\":{}}}", ser(&app_core::format::convert_targets(f))?))
@@ -300,5 +312,27 @@ mod tests {
         }))
         .unwrap_err();
         assert!(e.contains("实验方向"), "{e}");
+    }
+
+    /// `sniff` 与桌面端 `document::from_path` 同口径：确证内容给格式 id，认不出给 null。
+    #[test]
+    fn sniff_op_reports_only_confident_formats() {
+        let out = handle_json(serde_json::json!({
+            "op": "sniff", "body": "@startuml\nA -> B\n@enduml\n"
+        }))
+        .unwrap();
+        assert!(out.contains(r#""format":"plantuml""#), "{out}");
+
+        let out = handle_json(serde_json::json!({
+            "op": "sniff", "body": "flowchart TD\n    A --> B\n"
+        }))
+        .unwrap();
+        assert!(out.contains(r#""format":"mermaid""#), "{out}");
+
+        let out = handle_json(serde_json::json!({
+            "op": "sniff", "body": "随便一段文字"
+        }))
+        .unwrap();
+        assert!(out.contains(r#""format":null"#), "{out}");
     }
 }
